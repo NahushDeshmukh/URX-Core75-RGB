@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 from ..models.layer_models import ModelError, check_id, check_name
 from ..models.scene import SceneError, SceneModel, scene_from_dict, scene_to_dict, validate_scene
@@ -28,6 +29,32 @@ _PROTECTED_DIR_NAMES = {"backups", "captures"}        # hardware evidence: scene
 
 class SceneStorageError(RuntimeError):
     """A storage operation was refused or failed. The message says why."""
+
+
+APP_DIR_NAME = "LayerLight"
+SCENES_DIR_NAME = "scenes"
+
+
+def default_scenes_dir(env: Mapping[str, str] | None = None, platform: str | None = None, home: Path | None = None) -> Path:
+    """Standard per-user application-data location for scenes (resolved dynamically, never hardcoded, never inside the repo).
+
+    Windows: %LOCALAPPDATA%/LayerLight/scenes (falls back to <home>/AppData/Local)
+    macOS:   ~/Library/Application Support/LayerLight/scenes
+    Linux:   $XDG_DATA_HOME/LayerLight/scenes (falls back to ~/.local/share)
+    Pure function: it creates nothing. `env`/`platform`/`home` can be injected for tests.
+    """
+    env = os.environ if env is None else env
+    platform = sys.platform if platform is None else platform
+    home = Path.home() if home is None else Path(home)
+    if platform.startswith("win"):
+        local = env.get("LOCALAPPDATA")
+        base = Path(local) if local else home / "AppData" / "Local"
+    elif platform == "darwin":
+        base = home / "Library" / "Application Support"
+    else:
+        xdg = env.get("XDG_DATA_HOME")
+        base = Path(xdg) if xdg and Path(xdg).is_absolute() else home / ".local" / "share"
+    return base / APP_DIR_NAME / SCENES_DIR_NAME
 
 
 def _utc_now() -> str:
@@ -57,11 +84,20 @@ def parse_scene_text(text: str) -> SceneModel:
 
 
 class SceneStorage:
-    def __init__(self, directory, now: Callable[[], str] = _utc_now):
-        self.directory = Path(directory)
+    def __init__(self, directory=None, now: Callable[[], str] = _utc_now, scene_check: Callable | None = None):
+        """directory=None uses the standard per-user location (created if missing). Pass a directory to use another one (tests)."""
+        # scene_check(scene) may raise to reject a scene (e.g. an unknown device_layout); storage itself imports no device code.
+        self._scene_check = scene_check
+        default = directory is None
+        self.directory = default_scenes_dir() if default else Path(directory)
         if {p.lower() for p in self.directory.parts} & _PROTECTED_DIR_NAMES:
             raise SceneStorageError(f"refusing to store scenes under a protected evidence folder ({self.directory})")
         self._now = now
+        if default:
+            try:
+                self.directory.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise SceneStorageError(f"cannot create the scenes folder {self.directory}: {e}") from None
 
     # --- paths --------------------------------------------------------------------------------------------------
     def path_for(self, scene_id: str) -> Path:
@@ -84,9 +120,17 @@ class SceneStorage:
         except OSError as e:
             raise SceneStorageError(f"cannot read {path.name}: {e}") from None
         scene = parse_scene_text(text)
+        self._check(scene)
         if path.name != scene.scene_id + SUFFIX:
             raise SceneStorageError(f"{path.name} contains scene id {scene.scene_id!r}: file name and scene id must match")
         return scene
+
+    def _check(self, scene: SceneModel) -> None:
+        if self._scene_check is not None:
+            try:
+                self._scene_check(scene)
+            except (ValueError, SceneError) as e:
+                raise SceneStorageError(f"scene {scene.scene_id!r} rejected: {e}") from None
 
     # --- operations ---------------------------------------------------------------------------------------------
     def load(self, scene_id: str) -> SceneModel:
@@ -102,6 +146,7 @@ class SceneStorage:
             validate_scene(scene)
         except SceneError as e:
             raise SceneStorageError(f"refusing to save an invalid scene: {e}") from None
+        self._check(scene)
         dest = self.path_for(scene.scene_id)
         now = self._now()
         try:

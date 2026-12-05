@@ -185,3 +185,6 @@ Capture one more URX HUB session where only the Esc key is changed with HUB's no
 
 ## 2026-12-05: Step B scene models and JSON storage (offline)
 - `src/models/`, `src/storage/`, 109 tests, 403 total pass. Nothing sent, HID never opened, no scene applied to hardware.
+
+## 2026-12-05: Step C device profile (offline)
+- `src/devices/`, 77 new tests, 480 total pass. Default scenes folder added. Nothing sent, HID never opened.

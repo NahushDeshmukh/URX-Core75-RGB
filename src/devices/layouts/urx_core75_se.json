@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "layout_id": "urx_core75_se",
+  "name": "URX Core75 SE",
+  "unit": "key_unit",
+  "note": "PARTIAL: no key positions are recorded yet. Positions are added only when they are actually known (measured or supplied by the user); none are guessed from a generic 75% layout. This file never affects RGB buffer offsets.",
+  "keys": []
+}

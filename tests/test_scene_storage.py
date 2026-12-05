@@ -349,3 +349,39 @@ def test_the_real_evidence_files_are_untouched_by_the_scene_tests():
     if real.exists():
         assert hashlib.sha256(real.read_bytes()).hexdigest() == "2da2b3de2122f900859ff098c2c258ede45173d06b1e95e501475e7978a1575f"
     assert not list((root / "backups").glob("*.scene.json")) and not list((root / "captures").glob("*.scene.json"))
+
+
+# ---------------------------------------------------------------- default location
+def test_default_dir_windows_uses_localappdata():
+    from pathlib import Path
+    from src.storage import default_scenes_dir
+    p = default_scenes_dir({"LOCALAPPDATA": r"C:\X\Local"}, "win32", Path("H"))
+    assert p == Path(r"C:\X\Local") / "LayerLight" / "scenes"
+
+
+def test_default_dir_windows_fallback_macos_linux():
+    from pathlib import Path
+    from src.storage import default_scenes_dir
+    h = Path("/home/u")
+    assert default_scenes_dir({}, "win32", h) == h / "AppData" / "Local" / "LayerLight" / "scenes"
+    assert default_scenes_dir({}, "darwin", h) == h / "Library" / "Application Support" / "LayerLight" / "scenes"
+    assert default_scenes_dir({}, "linux", h) == h / ".local" / "share" / "LayerLight" / "scenes"
+    x = Path(__file__).resolve().parent            # any absolute path works on every OS
+    assert default_scenes_dir({"XDG_DATA_HOME": str(x)}, "linux", h) == x / "LayerLight" / "scenes"
+
+
+def test_default_storage_creates_folder_and_is_outside_repo(tmp_path, monkeypatch):
+    from src.storage import SceneStorage
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setattr("pathlib.Path.home", classmethod(lambda cls: tmp_path))
+    st = SceneStorage()
+    assert st.directory.is_dir() and st.directory.name == "scenes" and st.directory.parent.name == "LayerLight"
+    assert st.list_scenes() == []
+
+
+def test_explicit_directory_is_not_created_until_save(tmp_path):
+    from src.storage import SceneStorage
+    d = tmp_path / "custom"
+    st = SceneStorage(d)
+    assert st.directory == d and not d.exists()
