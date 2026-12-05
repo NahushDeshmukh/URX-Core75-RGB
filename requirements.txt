@@ -1,0 +1,6 @@
+# Phase 1 (offline analysis) needs only the Python standard library.
+pytest>=8
+# Phase 3A (read-only HID enumeration):
+hidapi>=0.14
+# Later phases (not installed or used yet):
+# PySide6     # Phase 5

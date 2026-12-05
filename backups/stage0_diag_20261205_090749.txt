@@ -1,0 +1,12 @@
+Packet-level diagnostics (hid.write return incl. report-ID byte; reply_len as returned by hid.read):
+  #01 AA 10  buf_len=65 write_ret=65 reply_len=64 elapsed_ms=1.9 timeout_ms=1000  -> ok
+  #02 AA 14  buf_len=65 write_ret=65 reply_len=64 elapsed_ms=1.93 timeout_ms=1000  -> ok
+  #03 AA 14  buf_len=65 write_ret=65 reply_len=64 elapsed_ms=1.89 timeout_ms=1000  -> ok
+  #04 AA 22  buf_len=65 write_ret=65 reply_len=64 elapsed_ms=1.86 timeout_ms=1000  -> ok
+  #05 AA 22  buf_len=65 write_ret=65 reply_len=64 elapsed_ms=1.87 timeout_ms=1000  -> ok
+  #06 AA 22  buf_len=65 write_ret=65 reply_len=64 elapsed_ms=1.91 timeout_ms=1000  -> ok
+  #07 AA 22  buf_len=65 write_ret=65 reply_len=64 elapsed_ms=1.88 timeout_ms=1000  -> ok
+  #08 AA 22  buf_len=65 write_ret=65 reply_len=64 elapsed_ms=1.86 timeout_ms=1000  -> ok
+  #09 AA 22  buf_len=65 write_ret=65 reply_len=64 elapsed_ms=1.9 timeout_ms=1000  -> ok
+  #10 AA 22  buf_len=65 write_ret=65 reply_len=64 elapsed_ms=1.91 timeout_ms=1000  -> ok
+  #11 AA 11  buf_len=65 write_ret=65 reply_len=64 elapsed_ms=1.89 timeout_ms=1000  -> ok
