@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .. import key_mapping
-from .device_profile import Confidence, DeviceProfile, KeyMapping
+from .device_profile import Confidence, DeviceProfile, KeyMapping, LinearRgbTranslation
 from .layout import load_layout
 
 PROFILE_ID = "urx_core75_se"
@@ -23,4 +23,5 @@ def build_urx_core75_se_profile() -> DeviceProfile:
                        Confidence.PHYSICALLY_CONFIRMED if k.physically_confirmed else Confidence.CAPTURE_SUPPORTED,
                        k.evidence) for k in key_mapping.KEYS.values()]
     maps.sort(key=lambda m: m.buffer_offset)
-    return DeviceProfile(PROFILE_ID, "URX Core75 SE", LED_COUNT, tuple(maps), load_layout(LAYOUT_PATH))
+    # URX-specific rule, enforced here (not universal): LED index = buffer offset / 3.
+    return DeviceProfile(PROFILE_ID, "URX Core75 SE", LED_COUNT, tuple(maps), load_layout(LAYOUT_PATH), LinearRgbTranslation(3))

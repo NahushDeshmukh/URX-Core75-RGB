@@ -3,7 +3,8 @@
 Six separate facts are kept apart (never derive one from another without recording evidence):
   1. physical key identity   KeyMapping.key_id        ('Esc', 'A', ...)
   2. logical LED index       KeyMapping.led_index     (what the engine's Frame is indexed by)
-  3. RGB buffer offset       KeyMapping.buffer_offset (byte offset in the device's RGB buffer; URX: 384 bytes)
+  3. RGB buffer offset       KeyMapping.buffer_offset (byte offset in the device's RGB buffer; URX: 384 bytes). The LED->offset
+                             rule belongs to the device (DeviceProfile.translation); the generic profile assumes none.
   4. visual position         DeviceProfile.layout     (layout.py; independent of 2 and 3)
   5. evidence / confidence   KeyMapping.confidence + .evidence
   6. physical confirmation   KeyMapping.physically_confirmed (derived from the confidence, USER-REPORTED where the evidence says so)
@@ -13,6 +14,7 @@ recovery or GUI code, and the engine does not import it. It only converts betwee
 """
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
 from typing import Mapping
@@ -28,6 +30,77 @@ class Confidence(Enum):
     PHYSICALLY_CONFIRMED = "physically_confirmed"     # the user saw this key change on the keyboard (evidence says how)
     CAPTURE_SUPPORTED = "capture_supported"           # a capture diff shows exactly this triplet changing; key identity from labels
     UNVERIFIED = "unverified"                         # hypothesis only
+
+
+class BufferTranslation(ABC):
+    """How ONE device turns an LED index into a position in its RGB buffer. The generic profile does not assume any relation
+    between them: each device supplies its own translation (URX uses LinearRgbTranslation)."""
+
+    @abstractmethod
+    def buffer_size(self, led_count: int) -> int: ...
+
+    @abstractmethod
+    def offset_for_led(self, led: int, led_count: int) -> int: ...
+
+    @abstractmethod
+    def led_for_offset(self, offset: int, led_count: int) -> int | None:
+        """LED whose triplet starts exactly at `offset`, or None if `offset` is not the start of an LED."""
+
+    def validate(self, led_count: int) -> None:
+        """Raise DeviceProfileError if this translation cannot describe `led_count` LEDs."""
+
+
+@dataclass(frozen=True)
+class LinearRgbTranslation(BufferTranslation):
+    """offset = led_index * bytes_per_led (the URX Core75 SE rule: LED index = offset / 3). Not a universal rule."""
+    bytes_per_led: int = 3
+
+    def __post_init__(self):
+        if type(self.bytes_per_led) is not int or self.bytes_per_led < 1:
+            raise DeviceProfileError(f"bytes_per_led must be a positive integer, got {self.bytes_per_led!r}")
+
+    def buffer_size(self, led_count: int) -> int:
+        return led_count * self.bytes_per_led
+
+    def offset_for_led(self, led: int, led_count: int) -> int:
+        return led * self.bytes_per_led
+
+    def led_for_offset(self, offset: int, led_count: int) -> int | None:
+        if offset < 0 or offset % self.bytes_per_led or offset // self.bytes_per_led >= led_count:
+            return None
+        return offset // self.bytes_per_led
+
+
+@dataclass(frozen=True)
+class TableTranslation(BufferTranslation):
+    """A device whose LED order differs from its buffer order: `offsets[led]` is where that LED's triplet starts."""
+    offsets: tuple
+    size: int
+    bytes_per_led: int = 3
+
+    def __post_init__(self):
+        offs = tuple(self.offsets)
+        if type(self.size) is not int or self.size < 1 or type(self.bytes_per_led) is not int or self.bytes_per_led < 1:
+            raise DeviceProfileError("size and bytes_per_led must be positive integers")
+        if not offs or any(type(o) is not int or o < 0 or o + self.bytes_per_led > self.size for o in offs):
+            raise DeviceProfileError("every table offset must be a non-negative integer that fits inside the buffer")
+        ordered = sorted(offs)
+        if any(b - a < self.bytes_per_led for a, b in zip(ordered, ordered[1:])):
+            raise DeviceProfileError("table offsets must not overlap or repeat")
+        object.__setattr__(self, "offsets", offs)
+
+    def validate(self, led_count: int) -> None:
+        if len(self.offsets) != led_count:
+            raise DeviceProfileError(f"table has {len(self.offsets)} offsets but the device has {led_count} LEDs")
+
+    def buffer_size(self, led_count: int) -> int:
+        return self.size
+
+    def offset_for_led(self, led: int, led_count: int) -> int:
+        return self.offsets[led]
+
+    def led_for_offset(self, offset: int, led_count: int) -> int | None:
+        return self.offsets.index(offset) if offset in self.offsets else None
 
 
 @dataclass(frozen=True)
@@ -63,7 +136,7 @@ class DeviceProfile:
     led_count: int
     mappings: tuple = ()
     layout: KeyboardLayout | None = None
-    bytes_per_led: int = 3                       # RGB triplet; offset = led_index * bytes_per_led for this (linear) buffer
+    translation: BufferTranslation = LinearRgbTranslation()      # LED index -> buffer offset rule of THIS device (default: linear RGB)
 
     def __post_init__(self):
         try:
@@ -73,15 +146,15 @@ class DeviceProfile:
             raise DeviceProfileError(str(e)) from None
         if type(self.led_count) is not int or not 1 <= self.led_count <= MAX_LEDS:
             raise DeviceProfileError(f"led_count must be an integer 1..{MAX_LEDS}, got {self.led_count!r}")
-        if self.bytes_per_led != 3 or type(self.bytes_per_led) is not int:
-            raise DeviceProfileError("bytes_per_led must be 3 (RGB)")
+        if not isinstance(self.translation, BufferTranslation):
+            raise DeviceProfileError("translation must be a BufferTranslation")
+        self.translation.validate(self.led_count)
         maps = tuple(self.mappings)
         if not all(isinstance(m, KeyMapping) for m in maps):
             raise DeviceProfileError("mappings must be KeyMapping objects")
         keys: dict[str, str] = {}
         leds: dict[int, str] = {}
         offs: dict[int, str] = {}
-        size = self.led_count * self.bytes_per_led
         for m in maps:
             f = m.key_id.casefold()
             if f in keys:
@@ -92,12 +165,14 @@ class DeviceProfile:
                 raise DeviceProfileError(f"duplicate buffer offset {m.buffer_offset}: keys {offs[m.buffer_offset]!r} and {m.key_id!r}")
             if m.led_index >= self.led_count:
                 raise DeviceProfileError(f"key {m.key_id!r}: LED index {m.led_index} is outside 0..{self.led_count - 1}")
-            if m.buffer_offset % self.bytes_per_led or m.buffer_offset + self.bytes_per_led > size:
-                raise DeviceProfileError(f"key {m.key_id!r}: invalid RGB buffer offset {m.buffer_offset} "
-                                         f"(must be a multiple of {self.bytes_per_led} inside 0..{size - self.bytes_per_led})")
-            if m.buffer_offset != m.led_index * self.bytes_per_led:
-                raise DeviceProfileError(f"key {m.key_id!r}: buffer offset {m.buffer_offset} does not match LED index "
-                                         f"{m.led_index} for a linear RGB buffer (expected {m.led_index * self.bytes_per_led})")
+            led_at = self.translation.led_for_offset(m.buffer_offset, self.led_count)
+            if led_at is None:
+                raise DeviceProfileError(f"key {m.key_id!r}: invalid RGB buffer offset {m.buffer_offset} for this device's buffer "
+                                         f"({self.buffer_size} bytes)")
+            if led_at != m.led_index:
+                raise DeviceProfileError(f"key {m.key_id!r}: buffer offset {m.buffer_offset} does not match LED index {m.led_index} "
+                                         f"under this device's buffer translation (expected offset "
+                                         f"{self.translation.offset_for_led(m.led_index, self.led_count)})")
             keys[f], leds[m.led_index], offs[m.buffer_offset] = m.key_id, m.key_id, m.key_id
         if self.layout is not None:
             if not isinstance(self.layout, KeyboardLayout):
@@ -109,7 +184,7 @@ class DeviceProfile:
     # --- sizes -------------------------------------------------------------------------------------------------
     @property
     def buffer_size(self) -> int:
-        return self.led_count * self.bytes_per_led
+        return self.translation.buffer_size(self.led_count)
 
     # --- lookups ----------------------------------------------------------------------------------------------
     def _find(self, key_id) -> KeyMapping | None:
@@ -145,9 +220,10 @@ class DeviceProfile:
         return next((m.key_id for m in self.mappings if m.led_index == led), None)
 
     def key_for_offset(self, offset: int) -> str | None:
-        if type(offset) is not int or offset % self.bytes_per_led or not 0 <= offset < self.buffer_size:
+        led = self.translation.led_for_offset(offset, self.led_count) if type(offset) is int else None
+        if led is None:
             raise DeviceProfileError(f"invalid RGB buffer offset {offset!r}")
-        return self.key_for_led(offset // self.bytes_per_led)
+        return self.key_for_led(led)
 
     def keys_with(self, confidence: Confidence) -> tuple:
         return tuple(m.key_id for m in self.mappings if m.confidence is confidence)

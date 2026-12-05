@@ -188,3 +188,6 @@ Capture one more URX HUB session where only the Esc key is changed with HUB's no
 
 ## 2026-12-05: Step C device profile (offline)
 - `src/devices/`, 77 new tests, 480 total pass. Default scenes folder added. Nothing sent, HID never opened.
+
+## 2026-12-05: Step C review decisions + GUI-readiness audit (offline)
+- Per-device buffer translation, `src/app/storage_setup.py`, 9 new tests, 489 total pass. Nothing sent.

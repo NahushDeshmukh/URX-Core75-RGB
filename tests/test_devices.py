@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from src import key_mapping, protocol
-from src.devices import (Confidence, DeviceProfile, DeviceProfileError, KeyboardLayout, KeyMapping, LayoutKey, URX_CORE75_SE_ID,
+from src.devices import (LinearRgbTranslation, TableTranslation, Confidence, DeviceProfile, DeviceProfileError, KeyboardLayout, KeyMapping, LayoutKey, URX_CORE75_SE_ID,
                          build_urx_core75_se_profile, check_scene_for_profile, default_scene_check, get_profile,
                          layout_from_dict, layout_to_dict, load_layout, register_profile, registered_profile_ids,
                          scene_key_colors, unregister_profile)
@@ -144,7 +144,7 @@ def test_mapping_requires_evidence_unless_unverified():
 
 
 @pytest.mark.parametrize("kw", [dict(led_count=0), dict(led_count=4097), dict(led_count=True), dict(led_count=1.5),
-                                dict(profile_id="a b"), dict(name=" "), dict(bytes_per_led=4)])
+                                dict(profile_id="a b"), dict(name=" "), dict(translation="linear")])
 def test_profile_rejects_bad_fields(kw):
     args = dict(profile_id="test_kb", name="T", led_count=8)
     args.update(kw)
