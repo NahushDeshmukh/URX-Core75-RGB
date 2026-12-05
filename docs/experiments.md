@@ -182,3 +182,6 @@ Capture one more URX HUB session where only the Esc key is changed with HUB's no
 
 ## 2026-12-05: engine decisions applied; offline recovery implemented
 - Engine: one `enabled` flag, base layer flagless, Replace ignores opacity (see ARCHITECTURE). `src/recovery.py` + `tests/test_recovery.py` added (offline, fake keyboard only). No live mode, nothing sent, HID never opened.
+
+## 2026-12-05: Step B scene models and JSON storage (offline)
+- `src/models/`, `src/storage/`, 109 tests, 403 total pass. Nothing sent, HID never opened, no scene applied to hardware.
