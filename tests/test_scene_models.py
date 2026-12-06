@@ -96,7 +96,7 @@ def test_multiple_layers_carry_all_requested_fields():
     assert t.effect_type == "static" and t.blend_mode is BlendMode.ADDITIVE and t.opacity == 0.5 and t.mask == (45, 46, 47) and t.enabled
     assert g.enabled is False and g.palette == (RED, GREEN) and g.speed == 2.5 and g.direction == "reverse" and g.mask is None
     assert t.config == {"color": "#0000FF"} and rgb_to_hex(hex_to_rgb("#00ffaa")) == "#00FFAA"
-    assert supported_effect_types() == ["static"]
+    assert supported_effect_types() == ["breathing", "colour_cycle", "gradient", "static", "wave"]      # registry = engine catalog (Step 2b)
 
 
 @pytest.mark.parametrize("kw,needle", [
@@ -111,8 +111,8 @@ def test_invalid_layer_fields_are_rejected_with_clear_messages(kw, needle):
 
 
 def test_effect_type_must_be_registered_and_config_valid():
-    with pytest.raises(ModelError, match="unsupported effect type 'wave'"):
-        LayerModel("a", "A", "wave", config={})
+    with pytest.raises(ModelError, match="unsupported effect type 'sparkle'"):
+        LayerModel("a", "A", "sparkle", config={})
     for cfg in ({}, {"color": "red"}, {"color": "#00FF00", "extra": 1}, {"colour": "#00FF00"}, {"color": 5}):
         with pytest.raises(ModelError):
             LayerModel("a", "A", "static", config=cfg)

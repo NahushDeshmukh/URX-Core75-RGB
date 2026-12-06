@@ -6,6 +6,11 @@ Everything is immutable; every edit returns a NEW object, so editing the base ne
 Effect types are DATA, not code: a layer stores `effect_type` (a registry name) and an extensible `config` dict. Only the effect
 types registered here can be saved or loaded. Today that is `static` (the engine's StaticColor). A future effect registers itself with
 `register_effect_type(...)`, brings its own config validation, and needs no change to the scene format.
+
+The built-in effect types come from the ENGINE catalog: each one's `EffectInfo`/`ParamSpec` metadata is the single source of truth for its
+configuration (names, types, ranges, defaults, minimum palette size). `static` keeps its original strict config rule (the colour is required).
+Nothing is substituted silently: a saved layer must carry a palette that satisfies the effect's minimum, unknown settings are refused
+(never dropped), and speed/direction/palette/mask/opacity/blend mode are passed to the engine exactly as stored.
 """
 from __future__ import annotations
 
@@ -16,7 +21,8 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping
 
-from ..engine import BlendMode, Effect, EffectLayer, EngineError, Frame, Rgb, StaticColor, check_rgb, quantise_opacity
+from ..engine import (BlendMode, Effect, EffectInfo, EffectLayer, EngineError, Frame, Rgb, StaticColor, check_rgb, create_effect,
+                      effect_info, effect_names, quantise_opacity, validate_config)
 
 
 class ModelError(ValueError):
@@ -90,6 +96,7 @@ class EffectTypeSpec:
     name: str
     prepare: Callable[[dict], dict]            # validate + normalise the config, return it (raise ModelError if invalid)
     build: Callable[["LayerModel"], Effect]    # engine Effect for a layer of this type
+    info: EffectInfo | None = None             # metadata for GUI/validation (palette minimum, which controls apply); optional
 
 
 _REGISTRY: dict[str, EffectTypeSpec] = {}
@@ -112,7 +119,40 @@ def _static_prepare(config: dict) -> dict:
     return {"color": rgb_to_hex(hex_to_rgb(config["color"], "config.color"))}
 
 
-register_effect_type(EffectTypeSpec("static", _static_prepare, lambda layer: StaticColor(hex_to_rgb(layer.config["color"]))))
+register_effect_type(EffectTypeSpec("static", _static_prepare, lambda layer: StaticColor(hex_to_rgb(layer.config["color"])),
+                                    effect_info("static")))
+
+
+def _engine_spec(name: str) -> EffectTypeSpec:
+    """Registry entry for an engine catalog effect: validation and construction both come from the engine metadata."""
+    info = effect_info(name)
+
+    def prepare(config: dict) -> dict:
+        try:
+            return validate_config(info, config)
+        except EngineError as e:
+            raise ModelError(f"{name} config: {e}") from None
+
+    def build(layer: "LayerModel") -> Effect:
+        try:
+            return create_effect(name, layer.palette, layer.config)
+        except EngineError as e:
+            raise ModelError(f"{name}: {e}") from None
+
+    return EffectTypeSpec(name, prepare, build, info)
+
+
+for _name in effect_names():
+    if _name != "static":
+        register_effect_type(_engine_spec(_name))
+
+
+def effect_info_for(effect_type: str) -> EffectInfo | None:
+    """Metadata of a registered effect type (None for a type registered without any)."""
+    try:
+        return _REGISTRY[effect_type].info
+    except KeyError:
+        raise ModelError(f"unsupported effect type {effect_type!r} (supported: {', '.join(supported_effect_types())})") from None
 
 
 # ------------------------------------------------------------------ effect layer model
@@ -153,6 +193,9 @@ class LayerModel:
         if len(pal) > MAX_PALETTE:
             raise ModelError(f"palette has more than {MAX_PALETTE} colours")
         s(self, "palette", pal)
+        info = _REGISTRY[self.effect_type].info
+        if info is not None and len(pal) < info.min_palette:
+            raise ModelError(f"{self.effect_type} needs at least {info.min_palette} palette colour(s), got {len(pal)}")
         if self.mask is not None:
             if isinstance(self.mask, (str, bytes)) or not hasattr(self.mask, "__iter__"):
                 raise ModelError("mask must be a list of LED indices or null")
@@ -172,7 +215,37 @@ class LayerModel:
     def to_engine(self, led_count: int) -> EffectLayer:
         """The engine layer for this model (the compositor never sees models, only engine objects)."""
         return EffectLayer(self.layer_id, self.name, _REGISTRY[self.effect_type].build(self), self.enabled, self.opacity,
-                           self.blend_mode, None if self.mask is None else frozenset(self.mask))
+                           self.blend_mode, None if self.mask is None else frozenset(self.mask), self.speed, self.direction)
+
+    # --- registry-driven helpers (the GUI/session never hard-code an effect) ----------------------------------------
+    @property
+    def info(self) -> EffectInfo | None:
+        return _REGISTRY[self.effect_type].info
+
+    @property
+    def is_animated(self) -> bool:
+        """True if this layer changes over time right now: enabled, an effect that uses speed, and speed > 0."""
+        i = self.info
+        return bool(self.enabled and i is not None and i.uses_speed and self.speed > 0)
+
+    def with_effect_type(self, effect_type: str) -> "LayerModel":
+        """Same layer (id, enabled, blend, opacity, speed, direction, mask kept) switched to another effect type.
+        Settings that exist in both types and are valid are carried over; the rest take the new type's defaults. The palette is kept when
+        it satisfies the new type, otherwise the new type's default palette is used. An automatic name follows the type."""
+        new = effect_info_for(effect_type)
+        old = self.info
+        config: dict = {}
+        if new is not None:
+            for p in new.params:
+                try:
+                    config[p.key] = p.check(self.config[p.key]) if p.key in self.config else p.default
+                except EngineError:
+                    config[p.key] = p.default
+        palette = self.palette
+        if new is not None and new.uses_palette and len(palette) < max(1, new.min_palette):
+            palette = new.default_palette
+        name = new.display_name if (new is not None and old is not None and self.name == old.display_name) else self.name
+        return replace(self, effect_type=effect_type, config=config, palette=palette, name=name)
 
 
 # ------------------------------------------------------------------ base layer model
@@ -234,3 +307,12 @@ class BaseLayerModel:
         """Every LED that differs from `default_color` becomes an assigned LED, so `to_frame()` reproduces the frame exactly."""
         d = _rgb(default_color, "default_color")
         return cls(frame.led_count, d, {i: c for i, c in enumerate(frame.colors()) if c != d})
+
+
+def new_effect_layer(effect_type: str, layer_id: str, name: str | None = None, **kw) -> LayerModel:
+    """A layer of a registered effect type with the type's own default palette and settings (explicit `palette=`/`config=` win)."""
+    info = effect_info_for(effect_type)
+    if info is not None:
+        kw.setdefault("palette", info.default_palette)
+        kw.setdefault("config", info.defaults())
+    return LayerModel(layer_id, name or (info.display_name if info is not None else effect_type), effect_type, **kw)

@@ -9,11 +9,11 @@ immutable scene object, so effect-layer configuration is never lost. The session
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Callable
+from typing import Callable, Mapping
 
 from ..devices import DeviceProfile, DeviceProfileError, check_scene_for_profile
 from ..engine import BlendMode
-from ..models import LayerModel, SceneError, SceneModel, new_scene, new_scene_id
+from ..models import LayerModel, SceneError, SceneModel, new_effect_layer, new_scene, new_scene_id
 from ..models.layer_models import ModelError
 from ..storage import SceneStorage, SceneStorageError
 from .color_input import format_hex
@@ -44,6 +44,7 @@ class EditorSession:
         self.profile = profile
         self.storage = storage
         self._listeners: list[Callable[[], None]] = []
+        self._replaced_listeners: list[Callable[[], None]] = []
         self._undo: list[tuple] = []
         self._redo: list[tuple] = []
         self.selection: tuple = ()
@@ -55,6 +56,11 @@ class EditorSession:
     # --- change notification ---------------------------------------------------------------------------------
     def subscribe(self, fn: Callable[[], None]) -> None:
         self._listeners.append(fn)
+
+    def subscribe_scene_replaced(self, fn: Callable[[], None]) -> None:
+        """Called when the whole scene is replaced (new scene, load), NOT on ordinary edits, undo or redo. The preview uses it to restart
+        its runtime animation state: a new or loaded scene starts at phase 0."""
+        self._replaced_listeners.append(fn)
 
     def _changed(self) -> None:
         for fn in list(self._listeners):
@@ -71,6 +77,8 @@ class EditorSession:
         self._saved = _content(scene) if saved else None
         self._persisted = saved
         self.selected_layer = BASE_LAYER
+        for fn in list(self._replaced_listeners):
+            fn()
         self._changed()
 
     def new_scene(self, name: str = "Untitled scene") -> None:
@@ -233,7 +241,7 @@ class EditorSession:
     def _edit(self, label: str, fn) -> None:
         try:
             self.commit(fn(self.scene), label)
-        except (SceneError, ModelError) as e:
+        except (SceneError, ModelError, TypeError) as e:
             raise EditorError(str(e)) from None
 
     def _next_layer_id(self) -> str:
@@ -255,6 +263,108 @@ class EditorSession:
         self.selected_layer = layer_id
         self._changed()
         return layer_id
+
+    # --- effect layers (Step 2b). Every method below is exactly ONE undo step (or none if nothing actually changes). The effect type's
+    #     registry metadata is the source of truth: nothing here knows any effect's settings. Layer ids never change, so none of these edits
+    #     can restart a running animation (the preview keeps phase per layer id). Base colours are never touched.
+    def add_effect_layer(self, effect_type: str, *, use_selection: bool = True, name: str | None = None, **settings) -> str:
+        """Add a layer of a registered effect type on top, with that type's default palette and settings (`settings` may override any
+        LayerModel field, e.g. palette=, config=, speed=, direction=, blend_mode=, opacity=). Masked to the selected mapped keys if any."""
+        leds = sorted(self.profile.led_for_key(k) for k in self.selected_mapped) if use_selection else []
+        if leds and "mask" not in settings:
+            settings["mask"] = tuple(leds)
+        layer_id = self._next_layer_id()
+        try:
+            layer = new_effect_layer(effect_type, layer_id, name, **settings)
+        except (SceneError, ModelError, TypeError) as e:
+            raise EditorError(str(e)) from None
+        self._edit("Add effect layer", lambda s: s.add_layer(layer))
+        self.selected_layer = layer_id
+        self._changed()
+        return layer_id
+
+    def _update_layer(self, layer_id: str, label: str, **changes) -> None:
+        self._edit(label, lambda s: s.update_layer(layer_id, **changes))
+
+    def _layer(self, layer_id: str) -> LayerModel:
+        try:
+            return self.scene.get_layer(layer_id)
+        except SceneError as e:
+            raise EditorError(str(e)) from None
+
+    def rename_layer(self, layer_id: str, name: str) -> None:
+        self._update_layer(layer_id, "Rename layer", name=name)
+
+    def set_layer_effect_type(self, layer_id: str, effect_type: str) -> None:
+        """Switch the layer to another registered effect type; shared valid settings, blend, opacity, speed, direction and mask are kept."""
+        layer = self._layer(layer_id)
+        try:
+            new = layer.with_effect_type(effect_type)
+        except (SceneError, ModelError) as e:
+            raise EditorError(str(e)) from None
+        self._edit("Change effect type", lambda s: s.update_layer(layer_id, effect_type=new.effect_type, config=new.config,
+                                                                  palette=new.palette, name=new.name))
+
+    def set_layer_palette(self, layer_id: str, colours) -> None:
+        try:
+            palette = tuple(colours)
+        except TypeError:
+            raise EditorError("a palette must be a list of colours") from None
+        self._update_layer(layer_id, "Change palette", palette=palette)
+
+    def set_layer_speed(self, layer_id: str, speed: float) -> None:
+        self._update_layer(layer_id, "Change speed", speed=speed)
+
+    def set_layer_direction(self, layer_id: str, direction: str) -> None:
+        self._update_layer(layer_id, "Change direction", direction=direction)
+
+    def set_layer_param(self, layer_id: str, key: str, value) -> None:
+        """Change ONE effect setting (validated by the effect type's metadata: type, range, colour format; unknown keys are refused)."""
+        self.set_layer_config(layer_id, {key: value}, label=f"Change {key}")
+
+    def set_layer_config(self, layer_id: str, settings: Mapping, label: str = "Change effect settings") -> None:
+        """Change several effect settings as ONE undo step; settings not mentioned keep their current value."""
+        cfg = {**self._layer(layer_id).config, **dict(settings)}
+        self._update_layer(layer_id, label, config=cfg)
+
+    def set_layer_mask(self, layer_id: str, key_ids) -> None:
+        """Restrict the layer to these keys. Every key needs a verified RGB mapping (an LED index only ever comes from the mapping)."""
+        keys = list(key_ids)
+        if not keys:
+            raise EditorError("an empty mask would hide the layer; use clear_layer_mask to affect every key")
+        mapped, unmapped = split_mapped(self.profile, keys)
+        if unmapped:
+            raise EditorError(f"no RGB mapping for key(s) {unmapped}: they cannot be part of a mask")
+        self._update_layer(layer_id, "Change mask", mask=tuple(sorted({self.profile.led_for_key(k) for k in mapped})))
+
+    def set_layer_mask_from_selection(self, layer_id: str) -> None:
+        if not self.selected_mapped:
+            raise EditorError("select at least one key with an RGB mapping first")
+        self.set_layer_mask(layer_id, self.selected_mapped)
+
+    def clear_layer_mask(self, layer_id: str) -> None:
+        self._update_layer(layer_id, "Clear mask", mask=None)
+
+    def layer_mask_keys(self, layer_id: str):
+        """Key ids of the layer mask (None = every key). LEDs of a loaded scene that have no mapped key are not listed here."""
+        mask = self._layer(layer_id).mask
+        if mask is None:
+            return None
+        return tuple(k for k in (self.profile.key_for_led(i) for i in mask if i < self.profile.led_count) if k is not None)
+
+    def duplicate_layer(self, layer_id: str) -> str:
+        """Copy of a layer (every setting) placed directly above it, with a fresh id; the copy starts its own animation at phase 0."""
+        src = self._layer(layer_id)
+        new_id = self._next_layer_id()
+        ids = [l.layer_id for l in self.scene.layers]
+        try:
+            copy = replace(src, layer_id=new_id, name=(src.name + " copy")[:100])
+        except (SceneError, ModelError) as e:
+            raise EditorError(str(e)) from None
+        self._edit("Duplicate layer", lambda s: s.add_layer(copy, ids.index(layer_id) + 1))
+        self.selected_layer = new_id
+        self._changed()
+        return new_id
 
     def remove_layer(self, layer_id: str) -> None:
         self._edit("Remove layer", lambda s: s.remove_layer(layer_id))
