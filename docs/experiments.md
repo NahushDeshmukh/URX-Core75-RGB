@@ -191,3 +191,6 @@ Capture one more URX HUB session where only the Esc key is changed with HUB's no
 
 ## 2026-12-05: Step C review decisions + GUI-readiness audit (offline)
 - Per-device buffer translation, `src/app/storage_setup.py`, 9 new tests, 489 total pass. Nothing sent.
+
+## 2026-12-06: GUI Step 1 (software only)
+- Layout built from the reference image (81 keys + knob element), `src/app/` application layer, `gui/` PySide6 editor, 110 new tests; 599 total pass in the venv. HID never opened, nothing sent.

@@ -2,5 +2,6 @@
 pytest>=8
 # Phase 3A (read-only HID enumeration):
 hidapi>=0.14
-# Later phases (not installed or used yet):
-# PySide6     # Phase 5
+# GUI (approved 2026-12-06; install only inside the project's .venv):
+# Pinned below 6.10: PySide6 6.12 failed to load here (Anaconda's bundled VC++ runtime 14.42 is too old for it); 6.9.x loads.
+PySide6>=6.6,<6.10

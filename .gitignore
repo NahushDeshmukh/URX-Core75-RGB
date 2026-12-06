@@ -1,0 +1,4 @@
+# local virtual environment (PySide6 etc.): never commit
+.venv/
+__pycache__/
+*.pyc
