@@ -76,12 +76,49 @@ class LayoutKey:
                 self.y < o.y + o.height - _EPS and o.y < self.y + self.height - _EPS)
 
 
+ELEMENT_KINDS = ("knob", "decorative")
+
+
+@dataclass(frozen=True)
+class LayoutElement:
+    """A visible part of the keyboard that is NOT an RGB key (e.g. the rotary knob). It has no key identity, can never be given an
+    LED or buffer offset, and is never part of any RGB mapping. Drawn by the GUI; not selectable/editable as a key."""
+    element_id: str
+    kind: str                      # one of ELEMENT_KINDS
+    x: float
+    y: float
+    width: float = 1.0
+    height: float = 1.0
+    label: str | None = None
+
+    def __post_init__(self):
+        s = object.__setattr__
+        check_key_id(self.element_id, "element id")
+        if self.kind not in ELEMENT_KINDS:
+            raise DeviceProfileError(f"element {self.element_id!r}: kind must be one of {ELEMENT_KINDS}, got {self.kind!r}")
+        s(self, "x", _num(self.x, f"element {self.element_id!r} x", positive=False))
+        s(self, "y", _num(self.y, f"element {self.element_id!r} y", positive=False))
+        s(self, "width", _num(self.width, f"element {self.element_id!r} width", positive=True))
+        s(self, "height", _num(self.height, f"element {self.element_id!r} height", positive=True))
+        if self.label is not None:
+            try:
+                check_name(self.label, f"element {self.element_id!r} label")
+            except ModelError as e:
+                raise DeviceProfileError(str(e)) from None
+
+    def overlaps(self, o) -> bool:
+        return (self.x < o.x + o.width - _EPS and o.x < self.x + self.width - _EPS and
+                self.y < o.y + o.height - _EPS and o.y < self.y + self.height - _EPS)
+
+
 @dataclass(frozen=True)
 class KeyboardLayout:
     layout_id: str
     name: str
     keys: tuple = ()
     note: str = ""                 # e.g. why the layout is partial; free text, never interpreted
+    source: str = ""               # where the geometry comes from (e.g. 'reference-image-derived'); free text
+    elements: tuple = ()           # non-key visible parts (knob); optional, so older layouts stay valid
 
     def __post_init__(self):
         try:
@@ -89,8 +126,8 @@ class KeyboardLayout:
             check_name(self.name, "layout name")
         except ModelError as e:
             raise DeviceProfileError(str(e)) from None
-        if not isinstance(self.note, str):
-            raise DeviceProfileError("layout note must be text")
+        if not isinstance(self.note, str) or not isinstance(self.source, str):
+            raise DeviceProfileError("layout note and source must be text")
         keys = tuple(self.keys)
         if not all(isinstance(k, LayoutKey) for k in keys):
             raise DeviceProfileError("layout keys must be LayoutKey objects")
@@ -104,7 +141,29 @@ class KeyboardLayout:
             for b in keys[i + 1:]:
                 if a.overlaps(b):
                     raise DeviceProfileError(f"layout keys {a.key_id!r} and {b.key_id!r} overlap")
+        elements = tuple(self.elements)
+        if not all(isinstance(e, LayoutElement) for e in elements):
+            raise DeviceProfileError("layout elements must be LayoutElement objects")
+        ids = [e.element_id.casefold() for e in elements]
+        if len(set(ids)) != len(ids):
+            raise DeviceProfileError("duplicate element id in layout")
+        clash = set(ids) & set(seen)
+        if clash:
+            raise DeviceProfileError(f"element id(s) {sorted(clash)} collide with key identities")
+        for e in elements:
+            for k in keys:
+                if e.overlaps(k):
+                    raise DeviceProfileError(f"layout element {e.element_id!r} overlaps key {k.key_id!r}")
         object.__setattr__(self, "keys", keys)
+        object.__setattr__(self, "elements", elements)
+
+    @property
+    def bounds(self) -> tuple:
+        """(min_x, min_y, max_x, max_y) over keys and elements, in key units. (0, 0, 0, 0) for an empty layout."""
+        boxes = [(k.x, k.y, k.x + k.width, k.y + k.height) for k in self.keys + self.elements]
+        if not boxes:
+            return (0.0, 0.0, 0.0, 0.0)
+        return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
 
     def key(self, key_id: str) -> LayoutKey:
         f = key_id.casefold() if isinstance(key_id, str) else key_id
@@ -123,7 +182,9 @@ class KeyboardLayout:
 
 # ------------------------------------------------------------------ JSON (strict)
 _TOP_REQ = {"schema_version", "layout_id", "name", "unit", "keys"}
-_TOP_OPT = {"note"}
+_TOP_OPT = {"note", "source", "elements"}
+_EL_REQ = {"element_id", "kind", "x", "y"}
+_EL_OPT = {"width", "height", "label"}
 _KEY_REQ = {"key_id", "x", "y"}
 _KEY_OPT = {"width", "height", "row", "column", "label"}
 
@@ -150,12 +211,21 @@ def layout_from_dict(d: Any) -> KeyboardLayout:
         _keys_ok(k, _KEY_REQ, _KEY_OPT, f"layout keys[{i}]")
         keys.append(LayoutKey(k["key_id"], k["x"], k["y"], k.get("width", 1.0), k.get("height", 1.0),
                               k.get("row"), k.get("column"), k.get("label")))
-    return KeyboardLayout(d["layout_id"], d["name"], tuple(keys), d.get("note", ""))
+    els = d.get("elements", [])
+    if not isinstance(els, list):
+        raise DeviceProfileError("layout elements must be a list")
+    elements = []
+    for i, e in enumerate(els):
+        _keys_ok(e, _EL_REQ, _EL_OPT, f"layout elements[{i}]")
+        elements.append(LayoutElement(e["element_id"], e["kind"], e["x"], e["y"], e.get("width", 1.0), e.get("height", 1.0), e.get("label")))
+    return KeyboardLayout(d["layout_id"], d["name"], tuple(keys), d.get("note", ""), d.get("source", ""), tuple(elements))
 
 
 def layout_to_dict(layout: KeyboardLayout) -> dict:
     return {"schema_version": LAYOUT_SCHEMA_VERSION, "layout_id": layout.layout_id, "name": layout.name, "unit": UNIT,
-            "note": layout.note,
+            "note": layout.note, "source": layout.source,
+            "elements": [{"element_id": e.element_id, "kind": e.kind, "x": e.x, "y": e.y, "width": e.width, "height": e.height,
+                          "label": e.label} for e in layout.elements],
             "keys": [{"key_id": k.key_id, "x": k.x, "y": k.y, "width": k.width, "height": k.height, "row": k.row,
                       "column": k.column, "label": k.label} for k in layout.keys]}
 

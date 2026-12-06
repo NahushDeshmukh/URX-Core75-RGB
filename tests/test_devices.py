@@ -73,11 +73,67 @@ def test_layout_json_round_trip_and_strict_fields():
         layout_from_dict([])
 
 
-def test_shipped_layout_is_valid_partial_and_has_no_rgb_fields():
+def test_shipped_layout_is_complete_visual_layout_with_no_rgb_fields():
     lay = load_layout(LAYOUT_PATH)
-    assert lay.layout_id == URX_CORE75_SE_ID and lay.keys == () and "PARTIAL" in lay.note
-    text = LAYOUT_PATH.read_text(encoding="utf-8").lower()
-    assert "offset" not in text.replace("never affects rgb buffer offsets", "") and "led" not in json.loads(text)["keys"].__repr__()
+    assert lay.layout_id == URX_CORE75_SE_ID and len(lay.keys) == 81 and "reference-image-derived" in lay.source
+    raw = json.loads(LAYOUT_PATH.read_text(encoding="utf-8"))
+    for k in raw["keys"] + raw["elements"]:
+        assert not ({"led", "led_index", "offset", "buffer_offset", "confidence", "physically_confirmed"} & set(k))
+
+
+def test_shipped_layout_knob_is_an_element_not_a_key():
+    lay = load_layout(LAYOUT_PATH)
+    assert [(e.element_id, e.kind) for e in lay.elements] == [("knob", "knob")]
+    assert not lay.has_key("knob") and not get_profile(URX_CORE75_SE_ID).has_mapping("knob")
+
+
+def test_shipped_layout_geometry_is_a_75_percent_ansi_board():
+    lay = load_layout(LAYOUT_PATH)
+    rows = {}
+    for k in lay.keys:
+        rows.setdefault(k.row, []).append(k)
+    assert sorted(rows) == [0, 1, 2, 3, 4, 5] and [len(rows[r]) for r in range(6)] == [14, 15, 15, 14, 14, 9]
+    w = {k.key_id: k.width for k in lay.keys}
+    assert (w["Tab"], w["Caps"], w["LShift"], w["RShift"], w["Enter"], w["Backspace"], w["Space"]) == (1.5, 1.75, 2.25, 1.75, 2.25, 2.0, 6.25)
+    for r in range(1, 5):                                           # rows 1-4 fill exactly 16u
+        assert abs(max(k.x + k.width for k in rows[r]) - 16.0) < 1e-9
+    assert lay.key("Up").x == lay.key("Down").x and lay.key("Home").x == lay.key("PgDn").x == 15.0
+    assert lay.bounds[0] == 0.0 and 16.0 <= lay.bounds[2] < 16.2 and lay.bounds[3] == 6.0
+
+
+def test_layout_elements_validation_and_backward_compatibility():
+    from src.devices import LayoutElement
+    k = LayoutKey("A", 0, 0)
+    KeyboardLayout("test_kb", "T", (k,), elements=(LayoutElement("knob", "knob", 2, 0),))
+    with pytest.raises(DeviceProfileError, match="overlaps key"):
+        KeyboardLayout("test_kb", "T", (k,), elements=(LayoutElement("knob", "knob", 0.5, 0),))
+    with pytest.raises(DeviceProfileError, match="collide"):
+        KeyboardLayout("test_kb", "T", (k,), elements=(LayoutElement("a", "knob", 3, 0),))
+    with pytest.raises(DeviceProfileError, match="duplicate element"):
+        KeyboardLayout("test_kb", "T", elements=(LayoutElement("k", "knob", 0, 0), LayoutElement("K", "knob", 3, 0)))
+    for bad in (dict(kind="button"), dict(width=0), dict(x=-1), dict(element_id="")):
+        args = dict(element_id="knob", kind="knob", x=0, y=0)
+        args.update(bad)
+        with pytest.raises(DeviceProfileError):
+            LayoutElement(**args)
+    old = {"schema_version": 1, "layout_id": "test_kb", "name": "T", "unit": "key_unit", "keys": []}     # no source/elements: still valid
+    assert layout_from_dict(old).elements == () and layout_from_dict(old).source == ""
+    lay = KeyboardLayout("test_kb", "T", (k,), "n", "src", (LayoutElement("knob", "knob", 2, 0, label="Knob"),))
+    assert layout_from_dict(json.loads(json.dumps(layout_to_dict(lay)))) == lay
+    assert KeyboardLayout("test_kb", "T").bounds == (0.0, 0.0, 0.0, 0.0)
+    bad = layout_to_dict(lay)
+    bad["elements"][0]["led"] = 3
+    with pytest.raises(DeviceProfileError):
+        layout_from_dict(bad)
+
+
+def test_layout_visual_position_never_decides_rgb_offset():
+    p = get_profile(URX_CORE75_SE_ID)
+    lay = p.layout
+    assert p.offset_for_key("Q") == 90 and p.offset_for_key("A") == 135 and p.offset_for_key("Enter") == 168
+    moved = KeyboardLayout(lay.layout_id, lay.name, tuple(LayoutKey(k.key_id, k.x + 0.01 * i, k.y) for i, k in enumerate(lay.keys)))
+    q = DeviceProfile(p.profile_id, p.name, p.led_count, p.mappings, moved, p.translation)
+    assert q.mappings == p.mappings and q.offset_for_key("Q") == 90
 
 
 def test_load_layout_missing_or_bad_file(tmp_path):
@@ -230,12 +286,17 @@ def test_urx_confirmed_keys_are_exactly_esc_a_s_and_nothing_is_unverified():
     assert p.offset_for_key("R") == 99 and p.mapping("R").confidence is Confidence.CAPTURE_SUPPORTED
 
 
-def test_urx_unmapped_keys_are_unknown_not_guessed():
+def test_urx_visible_but_unmapped_keys_have_no_rgb_mapping_and_other_names_are_unknown():
     p = build_urx_core75_se_profile()
-    for k in ("F1", "Space", "Backspace", "Z", "Tab"):
-        assert not p.has_mapping(k)
+    assert len(p.layout_keys_without_mapping()) == 81 - len(p.mappings) == 65
+    for k in ("F1", "Space", "Backspace", "Z", "Tab", "Up", "Fn"):
+        assert p.layout.has_key(k) and not p.has_mapping(k)
+        with pytest.raises(DeviceProfileError, match="no RGB mapping yet"):
+            p.mapping(k)
+    for k in ("knob", "Nope"):
         with pytest.raises(DeviceProfileError, match="unknown key"):
             p.mapping(k)
+    assert p.mapped_keys_without_position() == ()                       # every mapped key is visible in the layout
     assert p.key_for_led(44) is None and p.key_for_led(55) is None         # the documented gap at LED 55 stays unexplained
 
 
