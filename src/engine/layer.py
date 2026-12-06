@@ -10,12 +10,22 @@ bottom to top, so the result is deterministic.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import Iterable
 
 from .blend import BlendMode, quantise_opacity
 from .effects import Effect
 from .frame import EngineError, Frame, Rgb
+
+
+class Direction(str, Enum):
+    FORWARD = "forward"
+    REVERSE = "reverse"
+
+
+MAX_SPEED = 100.0
 
 
 @dataclass(frozen=True)
@@ -41,6 +51,8 @@ class EffectLayer:
     opacity: float = 1.0
     blend_mode: BlendMode = BlendMode.ALPHA
     mask: frozenset | None = None          # LED indices this layer may touch; None = every LED
+    speed: float = 1.0                     # multiples of the base period (effects that animate); 0 = frozen. Persistent setting
+    direction: Direction = Direction.FORWARD   # sign of the phase advance. Persistent setting (the phase itself is runtime state)
 
     def __post_init__(self):
         if not isinstance(self.layer_id, str) or not self.layer_id:
@@ -48,6 +60,12 @@ class EffectLayer:
         if not isinstance(self.effect, Effect):
             raise EngineError("effect must be an Effect")
         quantise_opacity(self.opacity)                         # validates
+        if type(self.speed) not in (int, float) or not math.isfinite(self.speed) or not 0 <= self.speed <= MAX_SPEED:
+            raise EngineError(f"speed must be a number in 0..{MAX_SPEED:g}, got {self.speed!r}")
+        try:
+            object.__setattr__(self, "direction", Direction(self.direction))
+        except ValueError:
+            raise EngineError(f"direction must be 'forward' or 'reverse', got {self.direction!r}") from None
         object.__setattr__(self, "blend_mode", BlendMode(self.blend_mode))
         if self.mask is not None:
             m = frozenset(self.mask)
@@ -58,6 +76,11 @@ class EffectLayer:
     @property
     def opacity_q(self) -> int:
         return quantise_opacity(self.opacity)
+
+    @property
+    def signed_speed(self) -> float:
+        """Phase advance per base period: +speed forward, -speed reverse."""
+        return self.speed if self.direction is Direction.FORWARD else -self.speed
 
     def changed(self, **changes) -> "EffectLayer":
         """Copy with some settings changed (validated again). The layer_id cannot change."""

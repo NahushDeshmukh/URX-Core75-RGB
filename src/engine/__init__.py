@@ -1,9 +1,17 @@
-"""LayerLight RGB engine (Step A foundation). Hardware-free: never import src.protocol, src.hid_device, src.rgb_buffer or a GUI."""
-from .blend import BlendMode, blend_pixel, quantise_opacity
+"""LayerLight RGB engine. Hardware-free: never import src.protocol, src.hid_device, src.rgb_buffer or a GUI."""
+from .animated import Breathing, ColourCycle, Gradient, Wave
+from .blend import BlendMode, blend_pixel, composite_pixel, quantise_opacity
+from .catalog import EFFECT_TYPES, create_effect, effect_info, effect_names
+from .colour import InterpolationMode
 from .compositor import compose
-from .effects import Effect, StaticColor
+from .effects import CoverageEffect, Effect, EffectOutput, StaticColor
 from .frame import EngineError, Frame, Rgb, check_rgb
-from .layer import BaseLayer, EffectLayer, LayerStack
+from .layer import BaseLayer, Direction, EffectLayer, LayerStack
+from .params import EffectInfo, ParamSpec, validate_config
+from .runtime import AnimationSettings, PhaseClock, RenderContext, RenderRuntime
 
-__all__ = ["BlendMode", "blend_pixel", "quantise_opacity", "compose", "Effect", "StaticColor", "EngineError", "Frame",
-           "Rgb", "check_rgb", "BaseLayer", "EffectLayer", "LayerStack"]
+__all__ = ["BlendMode", "blend_pixel", "composite_pixel", "quantise_opacity", "compose", "Effect", "CoverageEffect", "EffectOutput",
+           "StaticColor", "Gradient", "Wave", "Breathing", "ColourCycle", "EFFECT_TYPES", "create_effect", "effect_info",
+           "effect_names", "EffectInfo", "ParamSpec", "validate_config", "InterpolationMode", "EngineError", "Frame", "Rgb",
+           "check_rgb", "BaseLayer", "EffectLayer", "LayerStack", "Direction", "AnimationSettings", "PhaseClock", "RenderContext",
+           "RenderRuntime"]
