@@ -267,9 +267,16 @@ class DeviceManager:
                                "nothing was written: the keyboard changed since the plan was prepared; prepare a new plan", None, True)
         try:
             receipt = dev.write_rgb(plan.target_rgb)
-        except (TransportDisconnected, PartialWriteError) as e:  # a cut-off write is treated as a lost link with a possibly mixed state
-            self._link_lost(f"link lost during write: {e}")
-            return ApplyResult(WriteOutcome.ABORTED, self._state, False, (), f"write aborted, the keyboard may hold a PARTIAL state: {e}")
+        except (TransportDisconnected, PartialWriteError) as e:
+            # PARTIAL STATE POSSIBLE either way. DISCONNECTED only when the transport CONFIRMED the device is gone; a timeout, bad
+            # acknowledgement or any other failure leaves the link status unknown, so the state is UNKNOWN (grants revoked by both paths).
+            if isinstance(e, TransportDisconnected) or getattr(e, "disconnected", False):
+                self._link_lost(f"link lost during write: {e}")
+            else:
+                self._drop_device()               # a failed write session is never reused; the next AUTHORIZED read opens a fresh one
+                self._unknown(f"write failed after the first AA 23 was sent: {e}")
+            return ApplyResult(WriteOutcome.ABORTED, self._state, False, (),
+                               f"write aborted, PARTIAL STATE POSSIBLE (the keyboard may hold a mixture of old and new data): {e}")
         except (HardwareError, ProtocolError) as e:
             self._unknown(f"write failed: {e}")
             return ApplyResult(WriteOutcome.ABORTED, self._state, False, (), f"write failed, the keyboard state is UNKNOWN: {e}")

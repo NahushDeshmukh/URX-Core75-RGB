@@ -18,7 +18,7 @@ from enum import Enum
 from ..protocol import (ACK, ALLOWED_DEFAULT, CMD_READ_RGB, CMD_READ_SETTINGS, CMD_WRITE_RGB, HEADER_LEN, PACKET_LEN, RGB_LAYOUT,
                         RGB_LEN, SETTINGS_LEN, validate_packet)
 from .interfaces import (BadAcknowledgement, DeviceFinder, DeviceInfo, DeviceSnapshot, HardwareError, KeyboardDevice,
-                         PartialWriteError, TransportDisconnected, TransportTimeout, WriteReceipt)
+                         PartialWriteError, TransportDisconnected, TransportFault, TransportTimeout, WriteReceipt)
 
 URX_VID, URX_PID = 0x36B0, 0x3021
 FAKE_URX_INFO = DeviceInfo("urx_core75_se", URX_VID, URX_PID, "simulated URX Core75 SE (no hardware)")
@@ -65,6 +65,13 @@ class FaultPlan:
 
     def count(self, op: str) -> int:
         return self._counts.get(op, 0)
+
+
+SIM_DEFAULT_MAX_PACKETS = 40     # mirrors src.hid_device.MAX_PACKETS_PER_SESSION (a test pins the two together)
+
+
+class PacketCapReached(TransportFault):
+    """The simulated session reached its packet cap; the packet was NOT sent (like the real transport's TransportError)."""
 
 
 def default_rgb() -> bytes:
@@ -164,7 +171,7 @@ class FakeDevice(KeyboardDevice):
             k = max(0, min(int(f.params.get("chunks", 3)), len(RGB_LAYOUT) - 1))
             self._apply(rgb, k)
             kb.unplug()
-            raise PartialWriteError(f"simulated link loss after {k} of {len(RGB_LAYOUT)} chunks", k)
+            raise PartialWriteError(f"simulated link loss after {k} of {len(RGB_LAYOUT)} chunks", k, disconnected=True)
         if kind is FaultKind.BAD_ACK:
             if f.params.get("applied", False):
                 self._apply(rgb, len(RGB_LAYOUT))
@@ -187,15 +194,20 @@ class SimTransport:
     the allow-list is refused exactly as in the real transport) and answers like the captured device (header echo, byte 7 = 0x55,
     write replies echo the payload). Reply VALIDATION is the caller's job (`protocol.validate_response`), as with the real transport."""
 
-    def __init__(self, keyboard: FakeKeyboard, plan: FaultPlan | None = None):
+    def __init__(self, keyboard: FakeKeyboard, plan: FaultPlan | None = None, max_packets: int = SIM_DEFAULT_MAX_PACKETS):
+        if type(max_packets) is not int or max_packets < 1:
+            raise ValueError("max_packets must be a positive int")
         self.keyboard = keyboard
         self.plan = plan if plan is not None else FaultPlan()
+        self.max_packets = max_packets  # per-session cap, ENFORCED like Mi01Transport (default 40; a full apply needs 44)
         self.closed = False
         self.sent: list = []           # every request that was accepted for sending
 
     def exchange(self, packet: bytes) -> bytes:
         if self.closed:
             raise HardwareError("transport is closed")
+        if len(self.sent) >= self.max_packets:                 # same order as the real transport: cap first, then validation
+            raise PacketCapReached(f"per-session packet cap ({self.max_packets}) reached: nothing sent")
         cmd = validate_packet(packet, ALLOWED_DEFAULT)         # raises ProtocolError for AA 15 or any other command
         if not self.keyboard.connected:
             raise TransportDisconnected("device is not connected")

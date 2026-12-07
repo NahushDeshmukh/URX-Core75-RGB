@@ -39,9 +39,10 @@ class BadAcknowledgement(TransportFault):
 class PartialWriteError(TransportFault):
     """A write was cut off after `chunks_applied` whole chunks (the device may hold a mixture of old and new data)."""
 
-    def __init__(self, message: str, chunks_applied: int):
+    def __init__(self, message: str, chunks_applied: int, disconnected: bool = False):
         super().__init__(message)
         self.chunks_applied = chunks_applied
+        self.disconnected = disconnected     # True ONLY if the transport explicitly confirmed the device is gone (not for a mere timeout)
 
 
 @dataclass(frozen=True)
