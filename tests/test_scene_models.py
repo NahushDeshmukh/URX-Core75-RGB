@@ -96,7 +96,7 @@ def test_multiple_layers_carry_all_requested_fields():
     assert t.effect_type == "static" and t.blend_mode is BlendMode.ADDITIVE and t.opacity == 0.5 and t.mask == (45, 46, 47) and t.enabled
     assert g.enabled is False and g.palette == (RED, GREEN) and g.speed == 2.5 and g.direction == "reverse" and g.mask is None
     assert t.config == {"color": "#0000FF"} and rgb_to_hex(hex_to_rgb("#00ffaa")) == "#00FFAA"
-    assert supported_effect_types() == ["breathing", "colour_cycle", "gradient", "static", "wave"]      # registry = engine catalog (Step 2b)
+    assert supported_effect_types() == ["breathing", "colour_cycle", "gradient", "reactive", "static", "wave"]      # registry = engine catalog (Step 2b, 2d)
 
 
 @pytest.mark.parametrize("kw,needle", [

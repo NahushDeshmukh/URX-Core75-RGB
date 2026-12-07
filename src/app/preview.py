@@ -9,15 +9,20 @@ is ever saved. `tick(scene, wall_dt)` advances it (the Step 2c GUI timer just ca
 Phase continuity: phases are keyed by layer id and integrate speed over time (see src/engine/runtime.py), so editing speed, palette,
 opacity, blend mode, mask or effect settings never restarts an animation. A NEW or LOADED scene starts at phase 0: call `reset()` (or
 `attach(session)` once, which does it automatically whenever the session replaces its scene).
+Simulated key presses (Step 2d): `press_key(scene, key_id)` records a KeyEvent (LED + animation time) in the controller's EventLog, but only
+when the scene has an enabled reactive layer and the key has an RGB mapping. It does NOT need the timer to be running: the event is
+stored and `needs_ticks(scene)` becomes true, which is the GUI timer's cue to start; `tick` prunes expired events and `needs_ticks`
+falls back to false, which stops the timer again. Events are runtime state (never in a scene), cleared by `reset()` and dropped as soon as
+no enabled reactive layer remains. Nothing here reads a real keyboard.
 Only keys with a verified RGB mapping have a colour; unmapped keys are simply absent from `key_colors` (nothing is invented for them).
 """
 from __future__ import annotations
 
 from ..devices import DeviceProfile
-from ..engine import AnimationSettings, PhaseClock, RenderRuntime, compose
+from ..engine import AnimationSettings, EventLog, PhaseClock, RenderRuntime, compose
 from ..models import SceneModel
 from .animation import AnimationClock
-from .positions import led_positions
+from .positions import layout_extent, led_positions
 
 MODES = ("composite", "base")
 
@@ -30,6 +35,8 @@ class PreviewController:
         self.mode = mode
         self.settings = settings or AnimationSettings()
         self.positions = led_positions(profile)
+        self.extent = layout_extent(profile)
+        self.events = EventLog()                 # simulated key presses (runtime state, never saved)
         self.phase_clock = PhaseClock(self.settings, disabled_policy)
         self.clock = clock or AnimationClock()
         self.time = 0.0                          # animation seconds since the last reset (informational; phases drive the effects)
@@ -71,6 +78,7 @@ class PreviewController:
     def reset(self) -> None:
         """Back to the start: every layer at phase 0, time 0. Play/pause state and preview speed are kept."""
         self.phase_clock.reset()
+        self.events.clear()
         self.time = 0.0
 
     def attach(self, session) -> None:
@@ -82,6 +90,38 @@ class PreviewController:
     def has_animation(scene: SceneModel) -> bool:
         """True if some enabled layer is currently animated (an effect that moves, speed > 0). The GUI timer only needs to run then."""
         return any(layer.is_animated for layer in scene.layers)
+
+    # --- simulated key presses ----------------------------------------------------------------------------------
+    @staticmethod
+    def reactive_layers(scene: SceneModel) -> list:
+        """Enabled reactive layers (they are the only layers that react to simulated presses)."""
+        return [l for l in scene.layers if l.enabled and l.effect_type == "reactive"]
+
+    def can_press(self, scene: SceneModel) -> bool:
+        return bool(self.reactive_layers(scene))
+
+    def press_key(self, scene: SceneModel, key_id: str) -> bool:
+        """Record a simulated press of `key_id` now. False (nothing recorded) for a key without an RGB mapping or when no enabled
+        reactive layer exists. Works while paused (the flash is stored at the frozen time and fades once playback resumes)."""
+        if not self.can_press(scene) or not self.profile.has_mapping(key_id):
+            return False
+        self.events.press(self.profile.mapping(key_id).led_index, self.time)
+        return True
+
+    def has_live_events(self, scene: SceneModel) -> bool:
+        return len(self.events) > 0 and self.can_press(scene)
+
+    def needs_ticks(self, scene: SceneModel) -> bool:
+        """True if the picture can change by itself: a moving effect, or a reactive flash that is still fading."""
+        return self.has_animation(scene) or self.has_live_events(scene)
+
+    def _expire_events(self, scene: SceneModel) -> None:
+        layers = self.reactive_layers(scene)
+        if not layers:
+            self.events.clear()
+            return
+        life = max(l.config["fade_seconds"] for l in layers)          # the longest fade among enabled reactive layers
+        self.events.prune(self.time, life)
 
     def _stack(self, scene: SceneModel):
         if self._stack_cache is None or self._stack_cache[0] is not scene:
@@ -95,19 +135,21 @@ class PreviewController:
             return False
         self.phase_clock.advance(self._stack(scene), dt)
         self.time += dt
-        return self._mode == "composite" and self.has_animation(scene)
+        had_events = len(self.events) > 0                  # the frame that clears the last flash must still be repainted
+        self._expire_events(scene)
+        return self._mode == "composite" and (self.has_animation(scene) or had_events)
 
     # --- rendering --------------------------------------------------------------------------------------------
     def frame(self, scene: SceneModel):
         if self._mode != "composite":
             return scene.base.to_frame()
-        return compose(self._stack(scene), self.time, self.phase_clock.runtime(self.positions))
+        return compose(self._stack(scene), self.time, self.phase_clock.runtime(self.positions, self.events.events, self.extent))
 
     def frame_at(self, scene: SceneModel, t: float):
         """Deterministic render at animation time `t` (analytic phase = signed speed * t / base period); ignores the live clocks."""
         if self._mode != "composite":
             return scene.base.to_frame()
-        return compose(self._stack(scene), t, RenderRuntime(self.settings, self.positions))
+        return compose(self._stack(scene), t, RenderRuntime(self.settings, self.positions, None, self.events.events, self.extent))
 
     def key_colors(self, scene: SceneModel) -> dict:
         """{key_id: (r, g, b)} for every key that has an RGB mapping. Unmapped keys have no colour to show."""

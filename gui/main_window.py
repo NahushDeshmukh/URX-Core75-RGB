@@ -6,6 +6,8 @@ changed. Structural refreshes (`_refresh`) happen on edits, never per frame. Clo
 """
 from __future__ import annotations
 
+import random
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMainWindow, QScrollArea, QSplitter, QVBoxLayout, QWidget)
 
@@ -21,7 +23,7 @@ from .layer_panel import LayerPanel
 from .scene_panel import ScenePanel
 from .preview_driver import PreviewDriver
 from .scene_toolbar import SceneToolbar
-from .transport_bar import TransportBar
+from .transport_bar import BURST_KEYS, TransportBar
 
 
 class MainWindow(QMainWindow):
@@ -42,6 +44,12 @@ class MainWindow(QMainWindow):
         self.preview.attach(session)                       # a new or loaded scene restarts the animation at phase 0
         self.driver = PreviewDriver(session, self.preview, self._on_frame, parent=self)
         self.transport = TransportBar(self.preview, self.driver, self._on_frame)
+        self.driver.on_state = self.transport.refresh          # Play/Pause label and status follow the timer, also when it stops by itself
+        self._rng = random.Random()                        # only picks keys for "Random burst"; replaceable in tests
+        self.keyboard.key_pressed.connect(self._on_simulated_press)
+        self.transport.simulate.toggled.connect(self._on_simulate_toggled)
+        self.transport.press_selected.clicked.connect(self._press_selected)
+        self.transport.burst.clicked.connect(self._random_burst)
         self.toolbar = SceneToolbar(session, self.preview, self.save, self._refresh)
         self.addToolBar(self.toolbar)
 
@@ -111,6 +119,36 @@ class MainWindow(QMainWindow):
         if self.session.selection:
             self.info.refresh(colors)
         self.transport.update_time()
+
+    # --- simulated key presses (preview only) ------------------------------------------------------------------
+    def _on_simulate_toggled(self, on: bool) -> None:
+        self.keyboard.simulate_presses = on
+        self.statusBar().showMessage("Simulating key presses: clicks press keys instead of selecting them. Preview only." if on else
+                                     "Software preview only: nothing is sent to the keyboard.")
+
+    def _report_presses(self, pressed: int, asked: int) -> None:
+        if pressed:
+            self.transport.refresh()
+        elif not self.preview.can_press(self.session.display_scene):
+            self.statusBar().showMessage("No enabled Key press flash layer: add one (Add effect) to see simulated presses.")
+        elif asked:
+            self.statusBar().showMessage("That key has no RGB mapping, so it cannot be pressed in the preview.")
+
+    def _on_simulated_press(self, key_id: str) -> None:
+        self._report_presses(self.driver.press_many([key_id]), 1)
+
+    def _press_selected(self) -> None:
+        keys = list(self.session.selection)
+        if not keys:
+            self.statusBar().showMessage("Select one or more keys first.")
+            return
+        self._report_presses(self.driver.press_many(keys), len(keys))
+
+    def _random_burst(self) -> None:
+        profile = self.session.profile
+        pool = [m.key_id for m in profile.mappings]
+        keys = self._rng.sample(pool, min(BURST_KEYS, len(pool)))
+        self._report_presses(self.driver.press_many(keys), len(keys))
 
     def _on_transient(self) -> None:
         """A slider drag changed the candidate scene (no undo entry, no panel rebuild)."""

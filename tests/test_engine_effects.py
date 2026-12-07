@@ -186,7 +186,7 @@ def test_rainbow_anchor_colours():
 
 # ------------------------------------------------------------------ metadata and validation
 def test_every_catalog_effect_has_consistent_metadata_and_valid_defaults():
-    assert effect_names() == ["static", "gradient", "wave", "breathing", "colour_cycle"]
+    assert effect_names() == ["static", "gradient", "wave", "breathing", "colour_cycle", "reactive"]
     for name in effect_names():
         info = effect_info(name)
         assert info.type_name == name and info.display_name and info.description

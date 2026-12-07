@@ -70,7 +70,7 @@ class ParamControl:
             lab.setMinimumWidth(78)
             self.combo = QComboBox()
             for c in spec.choices:
-                self.combo.addItem(str(c), c)
+                self.combo.addItem(str(c).replace("_", " ").capitalize(), c)        # "ease_out" -> "Ease out" (the value stays the key)
             row.addWidget(lab)
             row.addWidget(self.combo, 1)
             self.widget.setToolTip(tip)

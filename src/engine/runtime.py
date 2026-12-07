@@ -17,6 +17,12 @@ PHASE POLICY (user requirement: animation continuity)
     * a NEW layer (an id the clock has not seen) starts at phase 0; a removed layer's phase is dropped (undoing a removal therefore
       starts that layer at phase 0 again);
     * `reset()` sets every phase to 0.
+
+SIMULATED KEY EVENTS (Step 2d, preview only)
+  A `KeyEvent` is (LED index, press time on the ANIMATION clock, sequence number). The `EventLog` is mutable runtime state owned by the
+  preview, exactly like the PhaseClock: never saved, cleared on reset. Because event times are animation-clock seconds, a paused preview
+  freezes every fade and a preview speed-up shortens them; no extra rule is needed. The log holds at most `MAX_EVENTS` events (the oldest
+  are dropped first). Nothing here reads a real keyboard: events only come from explicit `press` calls.
   Without a runtime (`compose(stack, t)` alone) the phase is the analytic value direction_sign * speed * t / base_period_s, which is
   deterministic in t; this is what tests and any offline export use.
 """
@@ -50,18 +56,76 @@ class AnimationSettings:
         object.__setattr__(self, "interpolation", InterpolationMode(self.interpolation))
 
 
+MAX_EVENTS = 64
+
+
+@dataclass(frozen=True)
+class KeyEvent:
+    """One simulated key press: which LED, when (animation seconds), and its running number (steps a palette per press)."""
+    led: int
+    t: float
+    seq: int = 0
+
+    def __post_init__(self):
+        if type(self.led) is not int or self.led < 0:
+            raise EngineError(f"event LED must be a non-negative integer, got {self.led!r}")
+        if type(self.t) not in (int, float) or not math.isfinite(self.t):
+            raise EngineError(f"event time must be a finite number, got {self.t!r}")
+        if type(self.seq) is not int or self.seq < 0:
+            raise EngineError(f"event sequence must be a non-negative integer, got {self.seq!r}")
+
+
+class EventLog:
+    """Bounded list of simulated key events (oldest dropped first once `limit` is exceeded). Runtime state; never serialised."""
+
+    def __init__(self, limit: int = MAX_EVENTS):
+        if type(limit) is not int or limit < 1:
+            raise EngineError(f"event limit must be a positive integer, got {limit!r}")
+        self.limit = limit
+        self._events: list[KeyEvent] = []
+        self._next_seq = 0
+
+    @property
+    def events(self) -> tuple:
+        return tuple(self._events)
+
+    def __len__(self) -> int:
+        return len(self._events)
+
+    def press(self, led: int, t: float) -> KeyEvent:
+        ev = KeyEvent(led, t, self._next_seq)
+        self._next_seq += 1
+        self._events.append(ev)
+        if len(self._events) > self.limit:
+            del self._events[:len(self._events) - self.limit]
+        return ev
+
+    def prune(self, t: float, max_age: float) -> int:
+        """Drop events that have lived `max_age` animation seconds or more (their coverage is 0 anyway). Returns how many."""
+        keep = [e for e in self._events if t - e.t < max_age]
+        dropped = len(self._events) - len(keep)
+        self._events = keep
+        return dropped
+
+    def clear(self) -> None:
+        self._events.clear()
+        self._next_seq = 0
+
+
 @dataclass(frozen=True)
 class RenderRuntime:
     """Everything transient one `compose` call may use.
 
     positions: per LED, (x, y) normalised to 0..1 (0,0 = top-left) or None for an LED with no known position; None = no positions at all.
     phases:    {layer_id: phase in cycles} from a PhaseClock; None = analytic phase from t. A layer missing from a given mapping is at 0.
-    events:    simulated input events (used by the reactive effect, Step 2d); empty now.
+    events:    simulated input events (KeyEvent; used by the reactive effect, Step 2d); empty when nothing was pressed.
+    extent:    (width, height) of the positions' bounding box in KEY UNITS (1 = a standard key), so effects can measure distances in keys.
     """
     settings: AnimationSettings = field(default_factory=AnimationSettings)
     positions: tuple | None = None
     phases: Mapping | None = None
     events: tuple = ()
+    extent: tuple = (1.0, 1.0)
 
     def __post_init__(self):
         if self.positions is not None:
@@ -79,6 +143,10 @@ class RenderRuntime:
         if self.phases is not None:
             object.__setattr__(self, "phases", MappingProxyType(dict(self.phases)))
         object.__setattr__(self, "events", tuple(self.events))
+        ext = tuple(self.extent)
+        if len(ext) != 2 or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in ext):
+            raise EngineError(f"extent must be two positive numbers, got {self.extent!r}")
+        object.__setattr__(self, "extent", (float(ext[0]), float(ext[1])))
 
 
 @dataclass(frozen=True)
@@ -90,6 +158,7 @@ class RenderContext:
     positions: tuple | None = None
     events: tuple = ()
     settings: AnimationSettings = field(default_factory=AnimationSettings)
+    extent: tuple = (1.0, 1.0)
 
     @classmethod
     def simple(cls, t: float, led_count: int) -> "RenderContext":
@@ -127,5 +196,5 @@ class PhaseClock:
     def reset(self) -> None:
         self._phase.clear()
 
-    def runtime(self, positions: tuple | None = None, events: tuple = ()) -> RenderRuntime:
-        return RenderRuntime(self.settings, positions, self.phases, events)
+    def runtime(self, positions: tuple | None = None, events: tuple = (), extent: tuple = (1.0, 1.0)) -> RenderRuntime:
+        return RenderRuntime(self.settings, positions, self.phases, events, extent)

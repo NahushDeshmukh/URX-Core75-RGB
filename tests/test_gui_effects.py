@@ -317,7 +317,7 @@ def test_layer_ordering_changes_the_composite_and_keeps_every_setting(win):
 
 def test_add_effect_menu_lists_the_registry_and_adds_layers(win):
     names = [a.text() for a in win.layers.add_menu.actions()]
-    assert names == ["Static colour", "Colour gradient", "Gradient wave", "Breathing", "Colour cycle"]
+    assert names == ["Static colour", "Colour gradient", "Gradient wave", "Breathing", "Colour cycle", "Key press flash (simulated)"]
     h = hist(win)
     next(a for a in win.layers.add_menu.actions() if a.text() == "Breathing").trigger()
     assert hist(win) == h + 1 and win.session.scene.layers[-1].effect_type == "breathing" and win.driver.running
@@ -804,13 +804,16 @@ def test_complete_preview_frame_cost_stays_well_inside_the_30_fps_budget(win):
         add(win, t, opacity=0.6)
     win.show()
     QApplication.processEvents()
+    win.driver.timer.stop()                                                   # frames are stepped by hand: the real timer would add unmeasured extra ticks
     run_frames(win, 10, 1 / 30)                                               # warm up
-    n, t0 = 90, time.perf_counter()
-    for _ in range(n):
-        win.driver.step(1 / 30)                                               # tick + compose + colour update + repaint scheduling
-        QApplication.processEvents()                                          # the actual painting
-    per_frame_ms = (time.perf_counter() - t0) / n * 1000
-    assert per_frame_ms < 25, per_frame_ms                                    # budget at 30 fps is 33 ms; typical result is far lower
+    best = float("inf")
+    for _ in range(3):                                                        # best of three batches: a busy machine must not fail a code test
+        n, t0 = 60, time.perf_counter()
+        for _ in range(n):
+            win.driver.step(1 / 30)                                           # tick + compose + colour update + repaint scheduling
+            QApplication.processEvents()                                      # the actual painting
+        best = min(best, (time.perf_counter() - t0) / n * 1000)
+    assert best < 25, best                                                    # budget at 30 fps is 33 ms; typical result is far lower
 
 
 # ================================================================== hardware independence

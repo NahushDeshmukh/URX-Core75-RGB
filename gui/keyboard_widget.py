@@ -6,7 +6,7 @@ only draws that fact (solid vs dashed outline, confidence dot). Every key is dra
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
@@ -23,9 +23,12 @@ def _text_color(rgb) -> QColor:
 
 
 class KeyboardWidget(QWidget):
+    key_pressed = Signal(str)             # a click while `simulate_presses` is on: a SIMULATED press (preview only, nothing is read or sent)
+
     def __init__(self, session: EditorSession, preview: PreviewController, parent=None):
         super().__init__(parent)
         self.session, self.preview = session, preview
+        self.simulate_presses = False         # off: clicks select keys; on: clicks report simulated presses instead
         self._colors: dict = {}
         self.setMouseTracking(True)
         self.setMinimumSize(560, 250)
@@ -167,6 +170,10 @@ class KeyboardWidget(QWidget):
         pos = ev.position()
         additive = bool(ev.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier))
         hit = self.key_at(pos.x(), pos.y())
+        if self.simulate_presses:
+            if hit is not None:
+                self.key_pressed.emit(hit)          # the selection is left alone while simulating
+            return
         if hit is not None:
             self.session.select_key(hit, additive)
         elif not additive:

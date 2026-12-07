@@ -7,6 +7,9 @@ Without positions the effect falls back to LED INDEX order (s = i / (n-1)); a si
 (the effect does not paint what it cannot place). Unmapped keys never reach an effect at all: they have no LED.
 
 Direction: the layer's direction is applied by the compositor as the sign of the phase advance, never inside an effect.
+
+Reactive (Step 2d) is the exception to "animate from phase": it animates from SIMULATED KEY EVENTS (ctx.events, press times on the
+animation clock) and ctx.t. See `Reactive`.
 """
 from __future__ import annotations
 
@@ -139,4 +142,100 @@ class ColourCycle(_PaletteEffect):
             pos = ctx.phase + self.spread * s
             cols.append(sample_palette(self.palette, pos, True, ctx.settings.interpolation) if self.palette else rainbow(pos))
             alp.append(255)
+        return _from_colours(cols, alp)
+
+
+DECAYS = ("linear", "exponential", "ease_out")
+COLOUR_MODES = ("fixed", "step")
+_EXP_K = 4.0
+_EXP_FLOOR = math.exp(-_EXP_K)
+
+
+def decay_level(kind: str, a: float) -> float:
+    """Remaining brightness 0..1 at normalised age `a` = age / fade (a = 0 gives 1.0, a >= 1 gives 0.0, always non-increasing).
+    linear: 1 - a.  ease_out: (1 - a)^2 (drops fast, long soft tail).  exponential: (e^-4a - e^-4) / (1 - e^-4) (reaches 0 at a = 1)."""
+    if a >= 1.0:
+        return 0.0
+    a = max(0.0, a)
+    if kind == "linear":
+        return 1.0 - a
+    if kind == "ease_out":
+        return (1.0 - a) ** 2
+    return (math.exp(-_EXP_K * a) - _EXP_FLOOR) / (1.0 - _EXP_FLOOR)
+
+
+@dataclass(frozen=True)
+class Reactive(_PaletteEffect):
+    """A simulated key press lights its key and fades out; transparent everywhere else (so the base colours below show through).
+    PREVIEW SIMULATION: the events come from clicks in the preview, never from a real keyboard.
+
+    For one event, age = ctx.t - event.t (animation seconds; events in the future are ignored) and a = age / fade_seconds.
+    The key itself gets coverage decay_level(decay, a). With trail_radius > 0 every other LED within that many KEY UNITS of the pressed key
+    (distance between key centres, measured with ctx.extent) gets the same coverage times (1 - distance / trail_radius): a ripple that
+    is dimmer further out and fades with the press. Several events: each LED takes the event that gives it the HIGHEST coverage (ties:
+    the newest); coverages never add up, so overlapping presses cannot overflow. The colour is that event's colour: palette[0] when
+    colour_mode is 'fixed', or palette[seq mod n] ('step': each press takes the next palette colour).
+    The saved layer holds only these settings; events are runtime state."""
+    palette: tuple
+    fade_seconds: float = 1.0
+    decay: str = "linear"
+    trail_radius: float = 0.0
+    colour_mode: str = "fixed"
+    kind = "reactive"
+    info = EffectInfo("reactive", "Key press flash (simulated)",
+                      "Simulated key presses flash and fade out. Preview only: no real key input is read.",
+                      (ParamSpec("fade_seconds", "Fade time (s)", "float", 1.0, 0.05, 10.0, 0.05,
+                                 help="How long a press lasts, in preview seconds"),
+                       ParamSpec("decay", "Decay curve", "choice", "linear", choices=DECAYS),
+                       ParamSpec("trail_radius", "Trail radius (keys)", "float", 0.0, 0.0, 8.0, 0.25,
+                                 help="0 = only the pressed key; larger lights neighbouring keys, dimmer with distance"),
+                       ParamSpec("colour_mode", "Colour per press", "choice", "fixed", choices=COLOUR_MODES,
+                                 help="fixed = first palette colour; step = the next palette colour on every press")),
+                      uses_palette=True, min_palette=1, uses_positions=True, default_palette=((255, 255, 255),))
+
+    def render_rgba(self, ctx: RenderContext) -> EffectOutput:
+        n = ctx.led_count
+        best = [0.0] * n                                   # strongest coverage per LED, and the event that gave it
+        src: list = [None] * n
+        trail = self.trail_radius > 0 and ctx.positions is not None
+        w, h = ctx.extent
+        for ev in ctx.events:                              # oldest first, so a tie goes to the newer event (>=)
+            if ev.led >= n:
+                continue
+            age = ctx.t - ev.t
+            if age < 0:
+                continue
+            level = decay_level(self.decay, age / self.fade_seconds)
+            if level <= 0.0:
+                continue
+            if level >= best[ev.led]:
+                best[ev.led], src[ev.led] = level, ev
+            if trail:
+                centre = ctx.positions[ev.led]
+                if centre is None:
+                    continue
+                cx, cy = centre
+                r = self.trail_radius
+                for i, p in enumerate(ctx.positions):
+                    if p is None or i == ev.led:
+                        continue
+                    dx, dy = (p[0] - cx) * w, (p[1] - cy) * h
+                    if dx >= r or -dx >= r or dy >= r or -dy >= r:        # cheap bounding-box test before the square root
+                        continue
+                    d = math.hypot(dx, dy)
+                    if d >= r:
+                        continue
+                    c = level * (1.0 - d / self.trail_radius)
+                    if c > 0.0 and c >= best[i]:
+                        best[i], src[i] = c, ev
+        cols, alp = [], []
+        m = len(self.palette)
+        for i in range(n):
+            ev = src[i]
+            if ev is None:
+                cols.append((0, 0, 0))
+                alp.append(0)
+            else:
+                cols.append(self.palette[ev.seq % m if self.colour_mode == "step" else 0])
+                alp.append(quantise_unit(best[i]))
         return _from_colours(cols, alp)

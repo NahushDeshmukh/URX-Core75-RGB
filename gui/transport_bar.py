@@ -6,13 +6,14 @@ Preview speed is a PREVIEW control (how fast the preview runs); each layer's own
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QProgressBar, QPushButton, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
 
 from src.app import PreviewController
 
 from .preview_driver import PreviewDriver
 
 SPEEDS = (0.25, 0.5, 1.0, 2.0, 4.0)
+BURST_KEYS = 6                                          # keys pressed at once by "Random burst"
 
 
 def format_time(seconds: float) -> str:
@@ -24,9 +25,12 @@ class TransportBar(QWidget):
     def __init__(self, preview: PreviewController, driver: PreviewDriver, on_reset, parent=None):
         super().__init__(parent)
         self.preview, self.driver, self._on_reset = preview, driver, on_reset
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        self.play = QPushButton("Pause")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+        row = QHBoxLayout()
+        outer.addLayout(row)
+        self.play = QPushButton("Play")                    # refresh() sets the real label from the actual state
         self.play.setMinimumWidth(78)
         self.reset = QPushButton("Reset")
         lab = QLabel("Preview speed")
@@ -43,19 +47,41 @@ class TransportBar(QWidget):
         self.cycle.setToolTip("Position within one base period (4 s at speed 1)")
         self.status = QLabel("")
         self.status.setObjectName("muted")
-        for w in (self.play, self.reset, lab, self.speed):
+        self.simulate = QCheckBox("Simulate presses")
+        self.simulate.setToolTip("While on, clicking a key triggers a simulated key press for the reactive layers "
+                                 "instead of selecting it. Preview only: no real key input is read or sent.")
+        for w in (self.play, self.reset, lab, self.speed, self.simulate):
             row.addWidget(w)
         row.addSpacing(10)
         row.addWidget(self.time)
         row.addWidget(self.cycle, 1)
         row.addWidget(self.status)
+        # second row, only while "Simulate presses" is on: explicit ways to press keys without clicking each one
+        self.sim_row = QWidget()
+        sr = QHBoxLayout(self.sim_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        self.press_selected = QPushButton("Press selected keys")
+        self.burst = QPushButton("Random burst")
+        self.sim_note = QLabel("Simulated presses (preview only): click a key to press it. Needs an enabled Key press flash layer.")
+        self.sim_note.setObjectName("muted")
+        for w in (self.press_selected, self.burst, self.sim_note):
+            sr.addWidget(w)
+        sr.addStretch(1)
+        self.sim_row.setVisible(False)
+        outer.addWidget(self.sim_row)
+        self.simulate.toggled.connect(self.sim_row.setVisible)
         self.play.clicked.connect(self._toggle)
         self.reset.clicked.connect(self._reset)
         self.speed.activated.connect(lambda _i: self._set_speed())
         self.refresh()
 
     def _toggle(self) -> None:
-        self.preview.toggle()
+        # The label says what a click does: "Pause" only while the timer really runs; otherwise "Play" makes sure playback is ON
+        # (so with nothing to animate, Play never flips the preview into the paused state by accident).
+        if self.driver.running:
+            self.preview.pause()
+        else:
+            self.preview.play()
         self.driver.sync()
         self.refresh()
 
@@ -78,7 +104,8 @@ class TransportBar(QWidget):
 
     def refresh(self) -> None:
         playing = self.preview.playing
-        self.play.setText("Pause" if playing else "Play")
+        running = playing and self.driver.running          # the button shows what a click does: Pause only while really playing
+        self.play.setText("Pause" if running else "Play")
         if self.speed.currentData() != self.preview.time_scale:
             i = self.speed.findData(self.preview.time_scale)
             if i >= 0:

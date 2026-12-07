@@ -37,7 +37,7 @@ def compose(stack: LayerStack, t: float = 0.0, runtime: RenderRuntime | None = N
             phase = rt.phases.get(layer.layer_id, 0.0)
         else:
             phase = layer.signed_speed * t / rt.settings.base_period_s
-        res = layer.effect.render_rgba(RenderContext(t, n, phase, rt.positions, rt.events, rt.settings))
+        res = layer.effect.render_rgba(RenderContext(t, n, phase, rt.positions, rt.events, rt.settings, rt.extent))
         src = res.frame if isinstance(res, EffectOutput) else None
         if not isinstance(src, Frame) or src.led_count != n:
             raise EngineError(f"effect of layer {layer.layer_id!r} returned a frame with the wrong LED count")

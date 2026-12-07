@@ -1,12 +1,12 @@
 """The built-in effect types, by registry name. The scene layer (src/models) registers its effect types from here in Step 2b."""
 from __future__ import annotations
 
-from .animated import Breathing, ColourCycle, Gradient, Wave
+from .animated import Breathing, ColourCycle, Gradient, Reactive, Wave
 from .effects import Effect, StaticColor
 from .frame import EngineError
 from .params import EffectInfo
 
-EFFECT_TYPES: dict[str, type] = {c.kind: c for c in (StaticColor, Gradient, Wave, Breathing, ColourCycle)}
+EFFECT_TYPES: dict[str, type] = {c.kind: c for c in (StaticColor, Gradient, Wave, Breathing, ColourCycle, Reactive)}
 
 
 def effect_names() -> list[str]:
