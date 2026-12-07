@@ -159,6 +159,7 @@ class RenderContext:
     events: tuple = ()
     settings: AnimationSettings = field(default_factory=AnimationSettings)
     extent: tuple = (1.0, 1.0)
+    mask: frozenset | None = None         # LEDs this layer may paint (None = every LED); the compositor fills it in per layer
 
     @classmethod
     def simple(cls, t: float, led_count: int) -> "RenderContext":

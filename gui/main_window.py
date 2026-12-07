@@ -126,29 +126,40 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Simulating key presses: clicks press keys instead of selecting them. Preview only." if on else
                                      "Software preview only: nothing is sent to the keyboard.")
 
-    def _report_presses(self, pressed: int, asked: int) -> None:
+    def _rejection_text(self, reasons: set) -> str:
+        if "masked" in reasons and "unmapped" not in reasons:
+            return "That key is outside the key mask of the Key press flash layer, so it ignores presses."
+        if "unmapped" in reasons and "masked" not in reasons:
+            return "That key has no RGB mapping, so it cannot be pressed in the preview."
+        return "Those keys have no RGB mapping or are outside the Key press flash layer's mask, so they ignore presses."
+
+    def _report_presses(self, pressed: int, asked: int, rejections: set = frozenset()) -> None:
         if pressed:
             self.transport.refresh()
         elif not self.preview.can_press(self.session.display_scene):
             self.statusBar().showMessage("No enabled Key press flash layer: add one (Add effect) to see simulated presses.")
         elif asked:
-            self.statusBar().showMessage("That key has no RGB mapping, so it cannot be pressed in the preview.")
+            self.statusBar().showMessage(self._rejection_text(rejections))
+
+    def _reasons(self, keys) -> set:
+        scene = self.session.display_scene
+        return {r for r in (self.preview.press_rejection(scene, k) for k in keys) if r is not None}
 
     def _on_simulated_press(self, key_id: str) -> None:
-        self._report_presses(self.driver.press_many([key_id]), 1)
+        self._report_presses(self.driver.press_many([key_id]), 1, self._reasons([key_id]))
 
     def _press_selected(self) -> None:
         keys = list(self.session.selection)
         if not keys:
             self.statusBar().showMessage("Select one or more keys first.")
             return
-        self._report_presses(self.driver.press_many(keys), len(keys))
+        self._report_presses(self.driver.press_many(keys), len(keys), self._reasons(keys))
 
     def _random_burst(self) -> None:
         profile = self.session.profile
         pool = [m.key_id for m in profile.mappings]
         keys = self._rng.sample(pool, min(BURST_KEYS, len(pool)))
-        self._report_presses(self.driver.press_many(keys), len(keys))
+        self._report_presses(self.driver.press_many(keys), len(keys), self._reasons(keys))
 
     def _on_transient(self) -> None:
         """A slider drag changed the candidate scene (no undo entry, no panel rebuild)."""

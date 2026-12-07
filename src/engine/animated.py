@@ -175,6 +175,9 @@ class Reactive(_PaletteEffect):
     is dimmer further out and fades with the press. Several events: each LED takes the event that gives it the HIGHEST coverage (ties:
     the newest); coverages never add up, so overlapping presses cannot overflow. The colour is that event's colour: palette[0] when
     colour_mode is 'fixed', or palette[seq mod n] ('step': each press takes the next palette colour).
+    Who may react (ctx.mask, ctx.positions): an event on an LED OUTSIDE the layer's mask is ignored (it neither lights nor trails), and a trail
+    only reaches LEDs that are inside the mask and have a position. When positions are supplied, an LED without a position is an unmapped
+    key: it never starts an event and never receives a trail. (Without positions at all there is no notion of mapping and only the mask applies.)
     The saved layer holds only these settings; events are runtime state."""
     palette: tuple
     fade_seconds: float = 1.0
@@ -199,9 +202,12 @@ class Reactive(_PaletteEffect):
         src: list = [None] * n
         trail = self.trail_radius > 0 and ctx.positions is not None
         w, h = ctx.extent
+        mask = ctx.mask
         for ev in ctx.events:                              # oldest first, so a tie goes to the newer event (>=)
-            if ev.led >= n:
-                continue
+            if ev.led >= n or (mask is not None and ev.led not in mask):
+                continue                                   # outside the frame or outside this layer's mask: the press is ignored
+            if ctx.positions is not None and ctx.positions[ev.led] is None:
+                continue                                   # an unmapped key never starts a flash
             age = ctx.t - ev.t
             if age < 0:
                 continue
@@ -217,7 +223,7 @@ class Reactive(_PaletteEffect):
                 cx, cy = centre
                 r = self.trail_radius
                 for i, p in enumerate(ctx.positions):
-                    if p is None or i == ev.led:
+                    if p is None or i == ev.led or (mask is not None and i not in mask):
                         continue
                     dx, dy = (p[0] - cx) * w, (p[1] - cy) * h
                     if dx >= r or -dx >= r or dy >= r or -dy >= r:        # cheap bounding-box test before the square root

@@ -188,9 +188,9 @@ def test_trail_skips_leds_without_a_position_and_needs_positions_at_all():
     assert cov(e, [KeyEvent(0, 0.0, 0)], 0.0, positions=None) == [255, 0, 0, 0]     # no positions: only the pressed key
 
 
-def test_a_press_on_an_led_without_a_position_lights_only_that_led():
-    pos = (None, (0.25, 0.5), (0.5, 0.5), (0.75, 0.5))
-    assert cov(fx(trail_radius=4.0), [KeyEvent(0, 0.0, 0)], 0.0, positions=pos, extent=ROW_EXTENT) == [255, 0, 0, 0]
+def test_a_press_on_an_led_without_a_position_is_ignored():
+    pos = (None, (0.25, 0.5), (0.5, 0.5), (0.75, 0.5))                # LED 0 is an unmapped key: it never starts a flash
+    assert cov(fx(trail_radius=4.0), [KeyEvent(0, 0.0, 0)], 0.0, positions=pos, extent=ROW_EXTENT) == [0, 0, 0, 0]
 
 
 # ================================================================== settings and registry
@@ -461,3 +461,195 @@ def test_no_keyboard_listener_or_hardware_name_appears_in_the_event_code():
         text = (ROOT / rel).read_text(encoding="utf-8").lower()
         for needle in ("pynput", "keyboard.hook", "import hid", "import usb", "win32api", "getasynckeystate", "setwindowshookex", "import keyboard"):
             assert needle not in text, (rel, needle)
+
+
+# ================================================================== key-mask semantics (review correction)
+def mctx(events, t, mask, positions=ROW, extent=ROW_EXTENT, n=4):
+    return RenderContext(t, n, 0.0, positions, tuple(events), extent=extent, mask=None if mask is None else frozenset(mask))
+
+
+def mcov(effect, events, t, mask, **kw):
+    return list(effect.render_rgba(mctx(events, t, mask, **kw)).alpha)
+
+
+def test_engine_case_1_an_event_outside_the_mask_is_ignored_even_next_to_masked_keys():
+    e = fx(trail_radius=3.0)
+    assert mcov(e, [KeyEvent(3, 0.0, 0)], 0.0, mask={0, 1}) == [0, 0, 0, 0]          # LED 3 is outside {0, 1}: no flash, no trail
+
+
+def test_engine_case_2_an_event_inside_the_mask_still_trails():
+    e = fx(trail_radius=3.0)
+    c = mcov(e, [KeyEvent(0, 0.0, 0)], 0.0, mask={0, 1})
+    assert c[0] == 255 and c[1] == quantise_unit(1 - 1 / 3)
+
+
+def test_engine_case_3_the_trail_reaches_only_leds_inside_the_mask():
+    e = fx(trail_radius=3.0)
+    c = mcov(e, [KeyEvent(0, 0.0, 0)], 0.0, mask={0, 2})                              # LED 1 is mapped and close, but outside the mask
+    assert c[0] == 255 and c[1] == 0 and c[2] == quantise_unit(1 - 2 / 3) and c[3] == 0
+
+
+def test_engine_case_4_unmapped_leds_neither_start_nor_receive():
+    pos = ((0.0, 0.5), None, (0.5, 0.5), None)                                        # LEDs 1 and 3 are unmapped
+    e = fx(trail_radius=8.0)
+    assert mcov(e, [KeyEvent(0, 0.0, 0)], 0.0, mask=None, positions=pos)[1::2] == [0, 0]
+    assert mcov(e, [KeyEvent(1, 0.0, 0), KeyEvent(3, 0.0, 1)], 0.0, mask=None, positions=pos) == [0, 0, 0, 0]
+    assert mcov(e, [KeyEvent(0, 0.0, 0)], 0.0, mask={0, 1, 2, 3}, positions=pos)[1::2] == [0, 0]       # a mask cannot make them reactive
+
+
+def test_the_mask_context_is_filled_in_per_layer_by_the_compositor():
+    a = EffectLayer("a", "a", fx([RED]), mask=frozenset({0}))
+    b = EffectLayer("b", "b", fx([GREEN]), mask=frozenset({1}))
+    st = LayerStack(BaseLayer(Frame.filled(4, BLUE)), (a, b))
+    rt = RenderRuntime(events=(KeyEvent(0, 0.0, 0), KeyEvent(1, 0.0, 1), KeyEvent(2, 0.0, 2)), positions=ROW, extent=ROW_EXTENT)
+    assert compose(st, 0.0, rt).colors() == [RED, GREEN, BLUE, BLUE]                  # each layer reacts only to presses inside its own mask
+
+
+# --- the same four cases through the preview controller (real device profile, real key mapping)
+def masked_session(tmp_path, keys, **cfg):
+    s, lid, pv = reactive_session(tmp_path, **cfg)
+    s.set_layer_mask(lid, keys)
+    return s, lid, pv
+
+
+def changed_leds(pv, scene):
+    base = scene.base.to_frame().colors()
+    return {i for i, (a, b) in enumerate(zip(pv.frame(scene).colors(), base)) if a != b}
+
+
+def led(key):
+    return P.mapping(key).led_index
+
+
+def test_case_1_pressing_a_key_outside_the_mask_is_rejected_and_creates_no_event(tmp_path):
+    s, lid, pv = masked_session(tmp_path, ["Q", "W"])
+    assert pv.press_rejection(s.scene, "E") == "masked" and pv.press_rejection(s.scene, "Q") is None
+    assert not pv.press_key(s.scene, "E") and len(pv.events) == 0 and not pv.needs_ticks(s.scene)
+    assert not pv.press_key(s.scene, "Esc") and len(pv.events) == 0
+    assert changed_leds(pv, s.scene) == set()
+
+
+def test_case_2_pressing_a_key_inside_the_mask_is_accepted_and_can_trail(tmp_path):
+    s, lid, pv = masked_session(tmp_path, ["Q", "W", "E"], trail_radius=2.0, fade_seconds=1.0)
+    assert pv.press_key(s.scene, "Q") and len(pv.events) == 1
+    assert changed_leds(pv, s.scene) == {led("Q"), led("W")}                           # W is 1 key away (inside the radius); E is exactly 2 (not)
+
+
+def test_case_3_the_trail_output_is_limited_to_mapped_keys_inside_the_mask(tmp_path):
+    keys = ["Q", "W", "A"]
+    s, lid, pv = masked_session(tmp_path, keys, trail_radius=8.0, fade_seconds=5.0)
+    for k in keys:
+        assert pv.press_key(s.scene, k)
+    assert changed_leds(pv, s.scene) == {led(k) for k in keys}                         # E, S, Esc ... are mapped and near, but outside the mask
+    base = s.scene.base.to_frame().colors()
+    for outside in ("E", "R", "S", "D", "Esc"):
+        assert pv.key_colors(s.scene)[outside] == base[led(outside)]
+
+
+def test_case_3b_with_no_mask_the_trail_reaches_mapped_keys_only(tmp_path):
+    s, lid, pv = reactive_session(tmp_path, trail_radius=8.0, fade_seconds=5.0)
+    assert pv.press_key(s.scene, "A")
+    got = changed_leds(pv, s.scene)
+    assert len(got) > 1 and got <= {m.led_index for m in P.mappings}                  # a real trail, and nothing outside the mapping
+
+
+def test_case_4_unmapped_keys_never_generate_or_receive_led_output(tmp_path):
+    s, lid, pv = reactive_session(tmp_path, trail_radius=8.0, fade_seconds=5.0)
+    assert pv.press_rejection(s.scene, "Tab") == "unmapped" and not pv.press_key(s.scene, "Tab")
+    for k in [m.key_id for m in P.mappings]:
+        pv.press_key(s.scene, k)                                                       # every mapped key at once, biggest trail
+    mapped = {m.led_index for m in P.mappings}
+    unmapped_leds = set(range(P.led_count)) - mapped
+    assert len(pv.events) == len(mapped) and unmapped_leds
+    assert changed_leds(pv, s.scene) <= mapped
+    frame, base = pv.frame(s.scene).colors(), s.scene.base.to_frame().colors()
+    assert all(frame[i] == base[i] for i in unmapped_leds)                             # every unmapped LED is exactly its base colour
+
+
+def test_with_two_reactive_layers_a_press_is_accepted_if_any_layer_admits_it_and_each_reacts_only_inside_its_mask(tmp_path):
+    s, lid, pv = masked_session(tmp_path, ["Q"], fade_seconds=5.0)
+    b = s.add_effect_layer("reactive", use_selection=False)
+    s.set_layer_mask(b, ["Esc"])
+    s.set_layer_palette(b, [GREEN])
+    assert pv.press_rejection(s.scene, "W") == "masked"                                # neither layer admits W
+    assert pv.press_key(s.scene, "Q") and pv.press_key(s.scene, "Esc")
+    assert changed_leds(pv, s.scene) == {led("Q"), led("Esc")}
+    assert lit(pv, s.scene, "Q") == WHITE and lit(pv, s.scene, "Esc") == GREEN         # Esc's flash comes from layer b only
+
+
+def test_a_mask_edit_hides_old_events_on_keys_that_are_now_masked_out_without_losing_them(tmp_path):
+    s, lid, pv = reactive_session(tmp_path, fade_seconds=5.0)
+    assert pv.press_key(s.scene, "A") and lit(pv, s.scene, "A") == WHITE
+    s.set_layer_mask(lid, ["Q"])
+    assert lit(pv, s.scene, "A") != WHITE                                               # the layer no longer paints A
+    s.clear_layer_mask(lid)
+    assert lit(pv, s.scene, "A") == WHITE and len(pv.events) == 1
+
+
+# ================================================================== undo / redo and the lifetime of events (attached preview)
+def attached(tmp_path, **cfg):
+    s, lid, pv = reactive_session(tmp_path, **cfg)
+    pv.attach(s)
+    return s, lid, pv
+
+
+def test_events_survive_undo_and_redo_of_unrelated_settings_while_a_reactive_layer_remains(tmp_path):
+    s, lid, pv = attached(tmp_path, fade_seconds=5.0)
+    wave = s.add_effect_layer("wave", use_selection=False)
+    assert pv.press_key(s.scene, "A") and pv.press_key(s.scene, "S")
+    events = pv.events.events
+    s.set_layer_speed(wave, 2.5)
+    s.set_layer_opacity(wave, 0.4)
+    s.set_layer_param(lid, "decay", "ease_out")                                         # a setting of the reactive layer itself
+    s.set_layer_palette(lid, [RED, BLUE])
+    s.set_selection(["A"])
+    s.apply_color(GREEN)                                                                # a base colour edit
+    assert pv.events.events == events
+    for _ in range(5):
+        s.undo()
+        assert pv.events.events == events
+    for _ in range(5):
+        s.redo()
+        assert pv.events.events == events
+    assert s.scene.get_layer(lid).config["decay"] == "ease_out" and len(pv.events) == 2
+
+
+def test_events_are_cleared_at_once_when_the_last_reactive_layer_is_removed_and_not_resurrected(tmp_path):
+    s, lid, pv = attached(tmp_path, fade_seconds=5.0)
+    pv.press_key(s.scene, "A")
+    s.remove_layer(lid)
+    assert len(pv.events) == 0                                                          # no tick needed
+    s.undo()                                                                            # the layer is back ...
+    assert s.scene.get_layer(lid) and len(pv.events) == 0 and not pv.needs_ticks(s.scene)       # ... but the old flash is gone
+    assert pv.press_key(s.scene, "A") and len(pv.events) == 1
+
+
+def test_events_are_cleared_at_once_when_the_last_reactive_layer_is_disabled(tmp_path):
+    s, lid, pv = attached(tmp_path, fade_seconds=5.0)
+    pv.press_key(s.scene, "A")
+    s.set_layer_enabled(lid, False)
+    assert len(pv.events) == 0
+    s.set_layer_enabled(lid, True)
+    assert len(pv.events) == 0 and not pv.needs_ticks(s.scene)
+    pv.press_key(s.scene, "A")
+    s.undo()                                                                            # undo of the enable: disabled again
+    assert len(pv.events) == 0 and not pv.can_press(s.scene)
+
+
+def test_events_stay_while_any_other_enabled_reactive_layer_remains(tmp_path):
+    s, lid, pv = attached(tmp_path, fade_seconds=5.0)
+    other = s.add_effect_layer("reactive", use_selection=False)
+    pv.press_key(s.scene, "A")
+    events = pv.events.events
+    s.set_layer_enabled(lid, False)
+    assert pv.events.events == events
+    s.remove_layer(other)
+    assert len(pv.events) == 0                                                          # now none is left
+
+
+def test_undoing_back_past_the_creation_of_the_only_reactive_layer_clears_events(tmp_path):
+    s, lid, pv = attached(tmp_path)
+    pv.press_key(s.scene, "A")
+    while s.scene.layers:
+        s.undo()
+    assert len(pv.events) == 0

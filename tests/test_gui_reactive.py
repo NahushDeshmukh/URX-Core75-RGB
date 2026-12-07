@@ -347,6 +347,61 @@ def test_complete_preview_frame_cost_with_64_live_events(win):
     assert min(medians) < 33, medians                                         # median frame stays inside the 30 fps budget
 
 
+# ================================================================== key mask (review correction)
+def test_clicking_a_key_outside_the_reactive_mask_is_rejected_with_an_explanation(win):
+    lid = reactive(win, fade_seconds=5.0)
+    win.session.set_layer_mask(lid, ["Q", "W"])
+    win.transport.simulate.setChecked(True)
+    click_key(win, "E")
+    assert len(win.preview.events) == 0 and not win.driver.running
+    assert "outside the key mask" in win.statusBar().currentMessage()
+    click_key(win, "Q")                                                    # inside the mask: accepted, timer starts
+    assert len(win.preview.events) == 1 and win.driver.running and colour(win, "Q") == WHITE
+
+
+def test_press_selected_and_burst_only_record_keys_the_mask_admits(win):
+    lid = reactive(win, fade_seconds=5.0)
+    win.session.set_layer_mask(lid, ["Q", "W"])
+    win.transport.simulate.setChecked(True)
+    win.session.set_selection(["Q", "E", "A", "Tab"])
+    win.transport.press_selected.click()
+    assert len(win.preview.events) == 1                                    # only Q
+    win._rng = random.Random(3)
+    win.transport.burst.click()
+    admitted = {win.session.profile.mapping(k).led_index for k in ("Q", "W")}
+    assert {e.led for e in win.preview.events.events} <= admitted
+
+
+def test_the_message_for_keys_that_are_both_unmapped_and_masked_names_both_reasons(win):
+    lid = reactive(win)
+    win.session.set_layer_mask(lid, ["Q"])
+    win.transport.simulate.setChecked(True)
+    win.session.set_selection(["E", "Tab"])
+    win.transport.press_selected.click()
+    msg = win.statusBar().currentMessage()
+    assert len(win.preview.events) == 0 and "no RGB mapping" in msg and "mask" in msg
+
+
+def test_undo_and_redo_of_unrelated_edits_keep_live_flashes_in_the_window(win):
+    lid = reactive(win, fade_seconds=5.0)
+    wave = add(win, "wave")
+    win.driver.press("A")
+    events = win.preview.events.events
+    win.session.set_layer_speed(wave, 2.0)
+    win.session.undo()
+    win.session.redo()
+    assert win.preview.events.events == events and win.driver.running
+
+
+def test_removing_the_last_reactive_layer_in_the_window_clears_flashes_and_stops_the_timer(win):
+    lid = reactive(win, fade_seconds=5.0)
+    win.driver.press("A")
+    assert win.driver.running
+    win.session.set_layer_enabled(lid, False)
+    assert len(win.preview.events) == 0 and not win.driver.running
+    assert win.transport.play.text() == "Play" and win.keyboard.displayed_color("A") == colour(win, "A")
+
+
 # ================================================================== hardware independence
 def test_no_physical_keyboard_hook_or_hardware_import_in_the_new_gui_code():
     for rel in ("gui/keyboard_widget.py", "gui/transport_bar.py", "gui/main_window.py", "gui/preview_driver.py", "gui/effect_panel.py"):

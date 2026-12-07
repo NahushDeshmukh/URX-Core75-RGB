@@ -84,6 +84,7 @@ class PreviewController:
     def attach(self, session) -> None:
         """Reset the animation whenever `session` replaces its scene (new scene, load). Ordinary edits do not reset anything."""
         session.subscribe_scene_replaced(self.reset)
+        session.subscribe(lambda: self._drop_orphan_events(session.scene))     # after any edit, undo or redo
 
     # --- animation --------------------------------------------------------------------------------------------
     @staticmethod
@@ -100,13 +101,33 @@ class PreviewController:
     def can_press(self, scene: SceneModel) -> bool:
         return bool(self.reactive_layers(scene))
 
+    def press_rejection(self, scene: SceneModel, key_id: str) -> str | None:
+        """Why a press of `key_id` would be refused, or None if it would be accepted: 'no_layer' (no enabled reactive layer),
+        'unmapped' (the key has no RGB mapping, so it has no LED) or 'masked' (the key is outside the mask of every enabled reactive layer)."""
+        layers = self.reactive_layers(scene)
+        if not layers:
+            return "no_layer"
+        if not self.profile.has_mapping(key_id):
+            return "unmapped"
+        led = self.profile.mapping(key_id).led_index
+        if not any(l.mask is None or led in l.mask for l in layers):
+            return "masked"
+        return None
+
     def press_key(self, scene: SceneModel, key_id: str) -> bool:
-        """Record a simulated press of `key_id` now. False (nothing recorded) for a key without an RGB mapping or when no enabled
-        reactive layer exists. Works while paused (the flash is stored at the frozen time and fades once playback resumes)."""
-        if not self.can_press(scene) or not self.profile.has_mapping(key_id):
+        """Record a simulated press of `key_id` now. False (nothing recorded) when `press_rejection` gives a reason: no enabled reactive
+        layer, a key without an RGB mapping, or a key outside every reactive layer's mask. Works while paused (the flash is stored at the
+        frozen time and fades once playback resumes)."""
+        if self.press_rejection(scene, key_id) is not None:
             return False
         self.events.press(self.profile.mapping(key_id).led_index, self.time)
         return True
+
+    def _drop_orphan_events(self, scene: SceneModel) -> None:
+        """Events belong to the enabled reactive layers: when the last one is removed or disabled (also by undo/redo) they are cleared at once.
+        Any other edit (settings, palette, mask, other layers, undo or redo of those) leaves the events alone."""
+        if len(self.events) and not self.can_press(scene):
+            self.events.clear()
 
     def has_live_events(self, scene: SceneModel) -> bool:
         return len(self.events) > 0 and self.can_press(scene)
