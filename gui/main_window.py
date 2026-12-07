@@ -9,7 +9,8 @@ from __future__ import annotations
 import random
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMainWindow, QScrollArea, QSplitter, QVBoxLayout, QWidget)
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import (QDockWidget, QHBoxLayout, QLabel, QMainWindow, QScrollArea, QSplitter, QVBoxLayout, QWidget)
 
 from src.app import EditorError, EditorSession, PreviewController
 
@@ -52,6 +53,14 @@ class MainWindow(QMainWindow):
         self.transport.burst.clicked.connect(self._random_burst)
         self.toolbar = SceneToolbar(session, self.preview, self.save, self._refresh)
         self.addToolBar(self.toolbar)
+        self.device_panel = None                           # created on first use: opening LayerLight loads no hardware module
+        self.device_dock = None
+        self.act_device = QAction("Device (simulated)", self)
+        self.act_device.setCheckable(True)
+        self.act_device.setToolTip("Simulated device panel: read, review and apply against a SIMULATED keyboard. No physical keyboard is used.")
+        self.act_device.toggled.connect(self._toggle_device_panel)
+        self.toolbar.addSeparator()
+        self.toolbar.addAction(self.act_device)
 
         left = QWidget()
         left.setObjectName("sidebar")
@@ -110,6 +119,7 @@ class MainWindow(QMainWindow):
         self.scenes.refresh()
         self.driver.sync()
         self.transport.refresh()
+        self._device_source_changed()
         mark = "*" if self.session.is_dirty else ""
         self.setWindowTitle(f"{self.session.scene.name}{mark} — LayerLight")
 
@@ -166,6 +176,31 @@ class MainWindow(QMainWindow):
         self._on_frame()
         self.driver.sync()
         self.transport.refresh()
+        self._device_source_changed()
+
+    # --- simulated device panel (lazy) ------------------------------------------------------------------------
+    def _toggle_device_panel(self, on: bool) -> None:
+        if on and self.device_dock is None:
+            from .device_panel import DevicePanel          # imported only now: this is the first (and only) place hardware code is loaded
+            self.device_panel = DevicePanel(self.session, self.preview, self.dialogs)
+            self.device_dock = QDockWidget("Device (simulated)", self)
+            self.device_dock.setObjectName("deviceDock")
+            self.device_dock.setFeatures(QDockWidget.DockWidgetClosable)
+            self.device_dock.setWidget(self.device_panel)
+            self.addDockWidget(Qt.BottomDockWidgetArea, self.device_dock)
+            self.resizeDocks([self.device_dock], [400], Qt.Vertical)
+            self.device_dock.visibilityChanged.connect(self._device_dock_visibility)
+        if self.device_dock is not None:
+            self.device_dock.setVisible(on)
+
+    def _device_dock_visibility(self, visible: bool) -> None:
+        """The user closed the dock with its X: untick the toolbar toggle (ignored while the whole window is hidden)."""
+        if self.isVisible() and self.act_device.isChecked() != bool(visible):
+            self.act_device.setChecked(bool(visible))
+
+    def _device_source_changed(self) -> None:
+        if self.device_panel is not None:
+            self.device_panel.on_source_changed()
 
     # --- actions ----------------------------------------------------------------------------------------------
     def save(self) -> bool:
@@ -193,6 +228,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, ev) -> None:
         if self.confirm_discard():
             self.driver.shutdown()                         # the preview timer never runs again
+            if self.device_panel is not None:
+                self.device_panel.shutdown()
             ev.accept()
         else:
             ev.ignore()

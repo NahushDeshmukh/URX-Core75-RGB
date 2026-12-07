@@ -437,6 +437,8 @@ def test_import_and_full_simulated_use_never_touch_hid_enumeration_or_a_device_h
 def test_application_modules_do_not_import_the_adapter_or_hardware():
     for base in ("gui", "analysis"):
         for path in (ROOT / base).rglob("*.py"):
+            if path.relative_to(ROOT).as_posix() == "gui/device_panel.py":
+                continue                                                           # H3: the one intended, lazily loaded consumer (via the workflow)
             assert "urx75" not in components(path) and "hardware" not in components(path), path
     for base in ("engine", "app", "models", "storage", "devices"):
         for path in (ROOT / "src" / base).rglob("*.py"):

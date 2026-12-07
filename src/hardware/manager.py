@@ -310,6 +310,17 @@ class DeviceManager:
             return
         self._link_lost(reason)
 
+    def disconnect(self) -> None:
+        """A DELIBERATE user disconnect (not a fault): drop the session, forget the snapshot, plan and verified state, revoke every grant
+        and enter DISCONNECTED. Sends nothing, restores nothing, and never reconnects: the way back is an explicit detect() and then a
+        fresh authorized read. Nothing is claimed about the keyboard's state afterwards. A no-op when there is nothing to disconnect."""
+        if self._state in (S.IDLE, S.ABSENT, S.DISCONNECTED):
+            return
+        self._drop_device()
+        self._lose_state()
+        self.last_error = None
+        self._set(S.DISCONNECTED, "disconnected by user")
+
     def close(self) -> None:
         """Release the device handle. Sends nothing, restores nothing."""
         self._drop_device()

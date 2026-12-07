@@ -50,4 +50,19 @@ QSlider::handle:horizontal:disabled {{ background: #4a505b; }}
 QSplitter::handle {{ background: {BORDER}; }}
 QStatusBar {{ background: {PANEL}; color: {MUTED}; border-top: 1px solid {BORDER}; }}
 QToolTip {{ background: {PANEL_ALT}; color: {TEXT}; border: 1px solid {BORDER}; padding: 4px; }}
+QLabel#chip {{ background: {PANEL_ALT}; border: 1px solid {BORDER}; border-radius: 9px; padding: 1px 9px; }}
+QLabel#chip[level="ok"] {{ color: {OK}; border-color: {OK}; }}
+QLabel#chip[level="warn"] {{ color: {WARN}; border-color: {WARN}; }}
+QLabel#chip[level="bad"] {{ color: {DANGER}; border-color: {DANGER}; }}
+QLabel#chip[level="idle"] {{ color: {MUTED}; }}
+QLabel#banner {{ border-radius: 6px; padding: 8px 10px; background: {PANEL_ALT}; border: 1px solid {BORDER}; }}
+QLabel#banner[level="ok"] {{ border-color: {OK}; background: #12261b; }}
+QLabel#banner[level="warn"] {{ border-color: {WARN}; background: #2b2210; }}
+QLabel#banner[level="bad"] {{ border-color: {DANGER}; background: #2c1517; }}
+QLabel#simbanner {{ background: #2b2210; color: {WARN}; border: 1px solid {WARN}; border-radius: 6px; padding: 4px 10px; font-weight: 600; }}
+QFrame#simbox {{ border: 1px dashed {WARN}; border-radius: 6px; }}
+QTableWidget {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 6px; gridline-color: {BORDER}; outline: none; }}
+QHeaderView::section {{ background: {PANEL_ALT}; color: {MUTED}; border: none; border-bottom: 1px solid {BORDER}; padding: 4px 6px; }}
+QDockWidget {{ titlebar-close-icon: none; }}
+QDockWidget::title {{ background: {PANEL}; padding: 6px 10px; border-top: 1px solid {BORDER}; color: {MUTED}; font-weight: 600; }}
 """

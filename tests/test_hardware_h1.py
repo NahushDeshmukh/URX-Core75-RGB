@@ -630,11 +630,15 @@ def test_hardware_package_imports_no_transport_recovery_gui_or_timers():
         assert not imported_components(path) & BANNED_IN_HARDWARE, (path.name, imported_components(path) & BANNED_IN_HARDWARE)
 
 
+# H3: the ONE intended consumer outside the hardware package. Exactly this file, nothing broader (it is loaded lazily by the window).
+ALLOWED_HARDWARE_CONSUMERS = {"gui/device_panel.py"}
+
+
 def test_nothing_else_imports_the_hardware_package_yet():
     offenders = []
     for base in ("src", "gui", "analysis"):
         for path in (ROOT / base).rglob("*.py"):
-            if "hardware" in path.parts:
+            if "hardware" in path.parts or path.relative_to(ROOT).as_posix() in ALLOWED_HARDWARE_CONSUMERS:
                 continue
             if "hardware" in imported_components(path):
                 offenders.append(str(path.relative_to(ROOT)))

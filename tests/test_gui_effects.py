@@ -738,6 +738,9 @@ def test_a_frame_repaints_only_the_keys_that_changed(win):
     s.clear_selection()
     win.show()
     QApplication.processEvents()
+    win.driver.timer.stop()                                                  # frames come ONLY from the manual step() calls below: a live
+    #                                                                          30 fps tick inside processEvents() would advance the animation
+    #                                                                          on a slow machine and legitimately repaint A and S
     kb = win.keyboard
     painted = []
     orig = kb._paint_key
@@ -755,6 +758,35 @@ def test_a_frame_repaints_only_the_keys_that_changed(win):
     kb.refresh_colors()
     QApplication.processEvents()
     assert painted == []                                                     # unchanged colours: no repaint at all
+    kb._paint_key = orig
+
+
+def test_unchanged_colours_repaint_nothing_however_long_the_event_loop_takes(win):
+    """Regression for an intermittent failure of the test above: its timing depended on the live preview timer. Here the wall-clock delay
+    that a loaded machine causes is forced on purpose (far longer than the timer interval) while the timer is stopped: no tick may happen
+    and nothing may be repainted. With the timer left running the same delay produces exactly one real tick and an A/S repaint."""
+    import time
+    s = win.session
+    s.set_selection(["A", "S"])
+    s.add_effect_layer("colour_cycle", blend_mode="replace")
+    s.clear_selection()
+    win.show()
+    QApplication.processEvents()
+    assert win.driver.running                                                # the premise: the timer really is live in this window
+    win.driver.timer.stop()
+    kb = win.keyboard
+    painted = []
+    orig = kb._paint_key
+    kb._paint_key = lambda p, t, k, sel: (painted.append(k.key_id), orig(p, t, k, sel))[1]
+    win.driver.step(0.25)
+    QApplication.processEvents()
+    assert {"A", "S"} <= set(painted)
+    painted.clear()
+    ticks = win.driver.ticks
+    time.sleep(3 * win.driver.timer.interval() / 1000)                       # deliberately longer than one timer interval
+    kb.refresh_colors()
+    QApplication.processEvents()
+    assert win.driver.ticks == ticks and painted == []
     kb._paint_key = orig
 
 

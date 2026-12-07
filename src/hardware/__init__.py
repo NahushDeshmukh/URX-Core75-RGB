@@ -14,5 +14,7 @@ from .interfaces import (BadAcknowledgement, DeviceFinder, DeviceInfo, DeviceSna
 from .manager import ALLOWED_TRANSITIONS, ApplyPlan, ApplyResult, ConnectionState, DeviceManager
 from .translator import FrameTranslator, TranslationError, TranslationResult
 from .urx75 import ALLOWED_TRANSPORT_TYPES, PHYSICAL_TRANSPORT_APPROVED, URX75_INFO, TransportNotApproved, Urx75Device
+from .workflow import (CAP_CHOICES, DEFAULT_CAP, DEVICE_NAME, ActionResult, ApplyView, CountingAuthorizer, DeviceStatus, DeviceWorkflow,
+                       DiffRow, ReviewView, RowKind, SimFault, SimUrx75Finder)
 from .verify import (VerificationError, VerificationResult, check_only_allowed_changed, diff_leds, diff_offsets, settings_unchanged,
                      verify_readback)
