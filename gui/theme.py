@@ -32,9 +32,13 @@ QToolButton:disabled, QPushButton:disabled {{ color: #5b616c; border-color: {PAN
 QPushButton#primary {{ background: {ACCENT}; color: #08111c; border-color: {ACCENT}; font-weight: 600; }}
 QPushButton#primary:disabled {{ background: #27415e; color: #6b7c91; border-color: #27415e; }}
 QPushButton#danger:hover {{ border-color: {DANGER}; color: {DANGER}; }}
-QLineEdit, QSpinBox, QComboBox {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 6px; padding: 4px 8px;
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 6px; padding: 4px 8px;
     selection-background-color: {ACCENT}; }}
-QLineEdit:focus, QSpinBox:focus, QComboBox:focus {{ border-color: {ACCENT}; }}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{ border-color: {ACCENT}; }}
+QProgressBar {{ background: {BORDER}; border: none; border-radius: 3px; }}
+QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {BORDER}; border-radius: 3px; background: {BG}; }}
+QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 QLineEdit[invalid="true"] {{ border-color: {DANGER}; }}
 QComboBox QAbstractItemView {{ background: {PANEL_ALT}; selection-background-color: {ACCENT}; selection-color: #08111c; }}
 QListWidget {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 6px; padding: 2px; outline: none; }}

@@ -1,7 +1,8 @@
 """User-facing prompts behind one small interface, so the window logic can be tested with a stub and never blocks on a real dialog."""
 from __future__ import annotations
 
-from PySide6.QtWidgets import QInputDialog, QMessageBox, QWidget
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QColorDialog, QInputDialog, QMessageBox, QWidget
 
 
 class Dialogs:
@@ -27,3 +28,8 @@ class Dialogs:
 
     def error(self, text: str) -> None:
         QMessageBox.warning(self.parent, "LayerLight", text)
+
+    def pick_color(self, initial=(255, 255, 255)):
+        """(r, g, b) chosen in the colour dialog, or None if cancelled."""
+        c = QColorDialog.getColor(QColor(*initial), self.parent, "Choose a colour")
+        return (c.red(), c.green(), c.blue()) if c.isValid() else None

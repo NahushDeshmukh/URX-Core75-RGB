@@ -38,8 +38,19 @@ class KeyboardWidget(QWidget):
 
     # --- state -----------------------------------------------------------------------------------------------
     def refresh(self) -> None:
-        self._colors = self.preview.key_colors(self.session.scene)
+        """Full refresh (structure, selection or scene changed): recompute every colour and repaint everything."""
+        self._colors = self.preview.key_colors(self.session.display_scene)
         self.update()
+
+    def refresh_colors(self) -> dict:
+        """Animation refresh: recompute colours and schedule a repaint of ONLY the keys whose colour changed (a few small rectangles).
+        Returns the new {key_id: rgb} so callers need not compute it twice."""
+        new = self.preview.key_colors(self.session.display_scene)
+        old, self._colors = self._colors, new
+        for key_id, colour in new.items():
+            if old.get(key_id) != colour:
+                self.update(self.key_rect(key_id).adjusted(-4, -4, 4, 4).toAlignedRect())      # margin covers the selection outline
+        return new
 
     @property
     def layout_(self):
@@ -69,7 +80,8 @@ class KeyboardWidget(QWidget):
         return f"{m.key_id}\nLED {m.led_index}, buffer offset {m.buffer_offset}\n{level}"
 
     # --- painting --------------------------------------------------------------------------------------------
-    def paintEvent(self, _event) -> None:
+    def paintEvent(self, event) -> None:
+        clip = QRectF(event.rect())
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.TextAntialiasing)
@@ -82,7 +94,8 @@ class KeyboardWidget(QWidget):
         p.drawRoundedRect(QRectF(l, tp, r - l, b - tp), 0.3 * t.scale, 0.3 * t.scale)
         selected = set(self.session.selection)
         for k in self.layout_.keys:
-            self._paint_key(p, t, k, k.key_id in selected)
+            if clip.intersects(QRectF(*rect_px(t, k.x, k.y, k.width, k.height, KEY_INSET)).adjusted(-4, -4, 4, 4)):
+                self._paint_key(p, t, k, k.key_id in selected)         # keys outside the dirty rectangle are not repainted
         for e in self.layout_.elements:
             self._paint_element(p, t, e)
         p.end()

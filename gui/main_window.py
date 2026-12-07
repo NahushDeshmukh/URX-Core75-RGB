@@ -1,6 +1,8 @@
 """MainWindow: wires the panels to one EditorSession. Left: scenes. Centre: keyboard + preview. Right: selection, colour, layers.
 
 This window never opens a device and sends nothing: the preview is software only (engine -> colours on screen).
+Animation: a PreviewDriver (the only timer) feeds elapsed time into the PreviewController; a tick repaints only the keys whose colour
+changed. Structural refreshes (`_refresh`) happen on edits, never per frame. Closing the window stops the timer.
 """
 from __future__ import annotations
 
@@ -12,11 +14,14 @@ from src.app import EditorError, EditorSession, PreviewController
 from . import theme
 from .color_picker import ColorPicker
 from .dialogs import Dialogs
+from .effect_panel import EffectPanel
 from .key_info import KeyInfo
 from .keyboard_widget import KeyboardWidget
 from .layer_panel import LayerPanel
 from .scene_panel import ScenePanel
+from .preview_driver import PreviewDriver
 from .scene_toolbar import SceneToolbar
+from .transport_bar import TransportBar
 
 
 class MainWindow(QMainWindow):
@@ -26,13 +31,17 @@ class MainWindow(QMainWindow):
         self.preview = preview or PreviewController(session.profile)
         self.dialogs = dialogs or Dialogs(self)
         self.setStyleSheet(theme.STYLESHEET)
-        self.resize(1480, 820)
+        self.resize(1560, 860)
 
         self.keyboard = KeyboardWidget(session, self.preview)
         self.scenes = ScenePanel(session, self.dialogs, self.confirm_discard)
         self.info = KeyInfo(session)
         self.picker = ColorPicker(session)
         self.layers = LayerPanel(session)
+        self.effects = EffectPanel(session, self.dialogs)
+        self.preview.attach(session)                       # a new or loaded scene restarts the animation at phase 0
+        self.driver = PreviewDriver(session, self.preview, self._on_frame, parent=self)
+        self.transport = TransportBar(self.preview, self.driver, self._on_frame)
         self.toolbar = SceneToolbar(session, self.preview, self.save, self._refresh)
         self.addToolBar(self.toolbar)
 
@@ -46,6 +55,7 @@ class MainWindow(QMainWindow):
         cl = QVBoxLayout(centre)
         cl.setContentsMargins(14, 14, 14, 8)
         cl.addWidget(self.keyboard, 1)
+        cl.addWidget(self.transport)
         legend = QLabel(f'<span style="color:{theme.OK}">●</span> physically confirmed &nbsp;&nbsp; '
                         f'<span style="color:{theme.WARN}">●</span> capture-supported &nbsp;&nbsp; '
                         f'<span style="color:{theme.MUTED}">▭</span> dashed = no RGB mapping (visible, not editable) '
@@ -58,7 +68,7 @@ class MainWindow(QMainWindow):
         rl = QVBoxLayout(right)
         rl.setContentsMargins(14, 14, 14, 14)
         rl.setSpacing(16)
-        for w in (self.info, self.picker, self.layers):
+        for w in (self.info, self.picker, self.layers, self.effects):
             rl.addWidget(w)
         rl.addStretch(1)
         scroll = QScrollArea()
@@ -68,28 +78,45 @@ class MainWindow(QMainWindow):
         scroll.setObjectName("sidebar")
 
         split = QSplitter(Qt.Horizontal)
-        for w, width in ((left, 230), (centre, 900), (scroll, 320)):
+        for w, width in ((left, 230), (centre, 900), (scroll, 410)):
             split.addWidget(w)
         split.setStretchFactor(1, 1)
-        split.setSizes([230, 900, 320])
+        split.setSizes([230, 900, 410])
         split.setChildrenCollapsible(False)
         self.setCentralWidget(split)
 
         self.picker.message.connect(self.statusBar().showMessage)
         session.subscribe(self._refresh)
+        session.subscribe_transient(self._on_transient)
         self._refresh()
         self.statusBar().showMessage("Software preview only: nothing is sent to the keyboard.")
 
     # --- refresh from state -----------------------------------------------------------------------------------
     def _refresh(self) -> None:
         self.keyboard.refresh()
-        self.info.refresh(self.preview.key_colors(self.session.scene))
+        self.info.refresh(self.preview.key_colors(self.session.display_scene))
         self.picker.refresh()
         self.layers.refresh()
+        self.effects.refresh()
         self.toolbar.refresh()
         self.scenes.refresh()
+        self.driver.sync()
+        self.transport.refresh()
         mark = "*" if self.session.is_dirty else ""
         self.setWindowTitle(f"{self.session.scene.name}{mark} — LayerLight")
+
+    def _on_frame(self) -> None:
+        """One animation frame (or a reset/drag preview): repaint only changed keys and refresh the cheap read-outs."""
+        colors = self.keyboard.refresh_colors()
+        if self.session.selection:
+            self.info.refresh(colors)
+        self.transport.update_time()
+
+    def _on_transient(self) -> None:
+        """A slider drag changed the candidate scene (no undo entry, no panel rebuild)."""
+        self._on_frame()
+        self.driver.sync()
+        self.transport.refresh()
 
     # --- actions ----------------------------------------------------------------------------------------------
     def save(self) -> bool:
@@ -115,4 +142,8 @@ class MainWindow(QMainWindow):
         return self.session.is_persisted or self.session.can_undo or self.session.can_redo
 
     def closeEvent(self, ev) -> None:
-        ev.accept() if self.confirm_discard() else ev.ignore()
+        if self.confirm_discard():
+            self.driver.shutdown()                         # the preview timer never runs again
+            ev.accept()
+        else:
+            ev.ignore()

@@ -5,6 +5,11 @@ displays this state and calls its methods; the colour/layer logic stays in the e
 
 Every user edit is ONE `commit(new_scene, label)`: a multi-key colour change is one undo step, and an undo restores the previous
 immutable scene object, so effect-layer configuration is never lost. The session never opens a device or sends anything.
+
+TRANSIENT EDITS (slider drags): `preview_layer_change` / `preview_layer_param` build a candidate scene from the committed scene and show it
+through `display_scene` WITHOUT touching the undo history or `scene`. A drag ends with a normal edit (one undo entry whose "before" is the
+untouched committed scene) or with `cancel_preview()` (nothing was ever applied). An invalid candidate raises EditorError and leaves both
+the committed scene and the previous valid candidate as they were. Any real commit, undo, redo or scene replacement drops the candidate.
 """
 from __future__ import annotations
 
@@ -45,6 +50,8 @@ class EditorSession:
         self.storage = storage
         self._listeners: list[Callable[[], None]] = []
         self._replaced_listeners: list[Callable[[], None]] = []
+        self._transient_listeners: list[Callable[[], None]] = []
+        self._transient: SceneModel | None = None
         self._undo: list[tuple] = []
         self._redo: list[tuple] = []
         self.selection: tuple = ()
@@ -62,6 +69,23 @@ class EditorSession:
         its runtime animation state: a new or loaded scene starts at phase 0."""
         self._replaced_listeners.append(fn)
 
+    def subscribe_transient(self, fn: Callable[[], None]) -> None:
+        """Called when a transient (drag) candidate is set or cancelled: a light notification, NOT a full change (no panel rebuild)."""
+        self._transient_listeners.append(fn)
+
+    def _notify_transient(self) -> None:
+        for fn in list(self._transient_listeners):
+            fn()
+
+    @property
+    def display_scene(self) -> SceneModel:
+        """What the preview should show: the transient candidate during a drag, otherwise the committed scene."""
+        return self._transient if self._transient is not None else self.scene
+
+    @property
+    def has_preview_edit(self) -> bool:
+        return self._transient is not None
+
     def _changed(self) -> None:
         for fn in list(self._listeners):
             fn()
@@ -72,6 +96,7 @@ class EditorSession:
 
     def _reset(self, scene: SceneModel, saved: bool) -> None:
         self.scene = scene
+        self._transient = None
         self._undo.clear()
         self._redo.clear()
         self._saved = _content(scene) if saved else None
@@ -129,7 +154,10 @@ class EditorSession:
     # --- undo / redo ------------------------------------------------------------------------------------------
     def commit(self, scene: SceneModel, label: str) -> bool:
         """Make `scene` current as ONE undo step. Returns False (and records nothing) if nothing actually changed."""
+        had_candidate, self._transient = self._transient is not None, None          # any real edit ends a drag candidate
         if _content(scene) == _content(self.scene):
+            if had_candidate:
+                self._notify_transient()                                              # the picture returns to the committed scene
             return False
         self._undo.append((label, self.scene))
         del self._undo[:-MAX_HISTORY]
@@ -162,6 +190,7 @@ class EditorSession:
         if not self._undo:
             return False
         label, previous = self._undo.pop()
+        self._transient = None
         self._redo.append((label, self.scene))
         self.scene = self._keep_stamps(previous)
         self._fix_layer_selection()
@@ -172,6 +201,7 @@ class EditorSession:
         if not self._redo:
             return False
         label, nxt = self._redo.pop()
+        self._transient = None
         self._undo.append((label, self.scene))
         self.scene = self._keep_stamps(nxt)
         self._fix_layer_selection()
@@ -365,6 +395,35 @@ class EditorSession:
         self.selected_layer = new_id
         self._changed()
         return new_id
+
+    # --- transient (drag) edits ---------------------------------------------------------------------------------
+    def preview_layer_change(self, layer_id: str, **changes) -> None:
+        """Show `changes` to a layer without committing (see the module docstring). Invalid values raise EditorError and change nothing."""
+        try:
+            candidate = self.scene.update_layer(layer_id, **changes)
+        except (SceneError, ModelError, TypeError) as e:
+            raise EditorError(str(e)) from None
+        self._transient = candidate if _content(candidate) != _content(self.scene) else None
+        self._notify_transient()
+
+    def preview_layer_param(self, layer_id: str, key: str, value) -> None:
+        self.preview_layer_change(layer_id, config={**self._layer(layer_id).config, key: value})
+
+    def commit_preview(self, label: str) -> bool:
+        """Commit the current candidate as ONE undo entry. False if there is none or it equals the committed scene."""
+        candidate, self._transient = self._transient, None
+        if candidate is None:
+            return False
+        if self.commit(candidate, label):
+            return True
+        self._notify_transient()
+        return False
+
+    def cancel_preview(self) -> None:
+        """Drop the candidate: the committed scene was never changed, so nothing needs undoing."""
+        if self._transient is not None:
+            self._transient = None
+            self._notify_transient()
 
     def remove_layer(self, layer_id: str) -> None:
         self._edit("Remove layer", lambda s: s.remove_layer(layer_id))
