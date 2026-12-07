@@ -14,8 +14,9 @@ explicit call):
 Rules enforced here (each has an automated test):
   * detect() is passive; read_state needs a READ grant (AA 22 puts OUT packets on the wire); writing needs a WRITE grant bound to the
     exact target buffer; there is NO recovery operation in this class and nothing re-sends anything after a fault or a disconnect;
-  * apply is two-phase: prepare_apply (fresh read, translate, backup, show the plan) then execute_apply (WRITE grant, one write, one
-    verifying read-back). No retries;
+  * apply is two-phase: prepare_apply (fresh read, translate, backup, show the plan) then execute_apply (READ grant: is the keyboard
+    still in the planned state? WRITE grant: one write; READ grant: verifying read-back). A changed keyboard rejects the plan with NO
+    write (stale plan). EVERY AA 22 read, including these two, needs its own READ grant at this boundary. No retries;
   * only ELIGIBLE keys are written (WritePolicy x DeviceProfile); every other byte is copied from the fresh read;
   * "acknowledged" and "verified" are different facts (WriteOutcome). Only a byte-for-byte equal read-back is VERIFIED.
 """
@@ -33,7 +34,7 @@ from .eligibility import FIRST_APPLY_POLICY, WritePolicy
 from .interfaces import (DeviceFinder, DeviceInfo, DeviceSnapshot, HardwareError, KeyboardDevice, PartialWriteError,
                          TransportDisconnected, WriteOutcome, WriteReceipt)
 from .translator import FrameTranslator
-from .verify import check_only_allowed_changed, settings_unchanged, verify_readback
+from .verify import check_only_allowed_changed, diff_offsets, settings_unchanged, verify_readback
 
 PLAN_TTL_S = 300.0
 
@@ -58,11 +59,13 @@ ALLOWED_TRANSITIONS = {
 }
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class ApplyPlan:
-    """What would be written, built from a FRESH read. Valid only until anything else happens to the manager."""
+    """What would be written, built from a FRESH read. Valid only until anything else happens to the manager, and only if the keyboard
+    still holds exactly `base` when it is executed (`base_sha256`): the preserved bytes must never overwrite newer device state."""
     target_rgb: bytes
     base: DeviceSnapshot
+    base_sha256: str               # SHA-256 of the RGB buffer this plan was built from
     digest: str                    # the typed-confirmation digest of the write group
     written_leds: tuple
     ignored_leds: tuple
@@ -71,6 +74,7 @@ class ApplyPlan:
     backup_ref: object             # whatever the backup sink returned: a backup exists before any write
     created_at: float
     epoch: int
+    stale: bool = False            # set when execution found the keyboard changed; a stale plan can never be executed
 
     @property
     def changed(self) -> bool:
@@ -85,6 +89,7 @@ class ApplyResult:
     mismatched_offsets: tuple = ()
     message: str = ""
     receipt: WriteReceipt | None = None
+    stale: bool = False            # True when the plan was rejected because the keyboard no longer held the planned base state
 
     @property
     def verified(self) -> bool:
@@ -219,24 +224,47 @@ class DeviceManager:
             ref = self._backup_sink(snap)
         except Exception as e:
             raise HardwareError(f"backup failed, nothing will be written: {e}") from e
-        plan = ApplyPlan(res.buffer, snap, write_digest(res.buffer), res.written_leds, res.ignored_leds, res.changed_offsets,
+        plan = ApplyPlan(res.buffer, snap, snap.rgb_sha256, write_digest(res.buffer), res.written_leds, res.ignored_leds, res.changed_offsets,
                          res.eligible_offsets, ref, self._auth.now(), self._epoch)
         self._plan = plan
         return plan
 
-    # --- apply, phase 2: one write + one verifying read-back ------------------------------------------------------
-    def execute_apply(self, plan: ApplyPlan, write_grant) -> ApplyResult:
-        if plan is not self._plan or self._state is not S.SYNCED or plan.epoch != self._epoch:
+    # --- apply, phase 2: freshness check, one write, one verifying read-back ----------------------------------------
+    def execute_apply(self, plan: ApplyPlan, write_grant, *, fresh_read_grant, verify_read_grant) -> ApplyResult:
+        """Three separately authorized steps, like the Stage scripts: a READ (is the keyboard still in the planned state?), the WRITE
+        (bound to the exact target buffer) and a READ (verification). Every AA 22 read needs its own READ grant. All three grants are
+        validated and burned BEFORE any device contact, so a bad grant means nothing was sent.
+        If the freshness read differs from the planned base (RGB or settings), NOTHING is written: the plan is marked stale, all
+        outstanding grants are revoked and a new prepare_apply is required. No automatic re-plan, no retry."""
+        if plan.stale or plan is not self._plan or self._state is not S.SYNCED or plan.epoch != self._epoch:
             raise HardwareError("plan is stale or not current: prepare a new one (it needs a fresh read)")
         if self._auth.now() - plan.created_at > PLAN_TTL_S:
             raise HardwareError("plan expired: prepare a new one")
         if not plan.changed:
             raise HardwareError("nothing to write: the target equals the keyboard's current buffer")
         check_only_allowed_changed(plan.base.rgb, plan.target_rgb, plan.eligible_offsets)
-        self._auth.consume(write_grant, Permission.WRITE, target_rgb=plan.target_rgb)   # raises before any device contact
+        self._auth.consume(fresh_read_grant, Permission.READ)
+        self._auth.consume(verify_read_grant, Permission.READ)
+        self._auth.consume(write_grant, Permission.WRITE, target_rgb=plan.target_rgb)   # all raise before any device contact
         self._plan = None
         self._epoch += 1
         dev = self._device
+        try:
+            fresh = dev.read_state()                              # freshness read (READ grant #1): nothing has been written yet
+        except TransportDisconnected as e:
+            self._link_lost(f"link lost before the write: {e}")
+            return ApplyResult(WriteOutcome.NOT_SENT, self._state, False, (), f"nothing was written (link lost): {e}")
+        except (HardwareError, ProtocolError) as e:
+            self._unknown(f"pre-write read failed: {e}")
+            return ApplyResult(WriteOutcome.NOT_SENT, self._state, False, (), f"nothing was written (pre-write read failed): {e}")
+        if fresh.rgb_sha256 != plan.base_sha256 or not settings_unchanged(plan.base.settings, fresh.settings):
+            plan.stale = True
+            self._auth.revoke_all()
+            self._snapshot = fresh                                # an authorized fresh read: this IS the current state now
+            self.last_error = "keyboard state changed since the plan was prepared"
+            self._set(S.SYNCED, "plan rejected: stale")
+            return ApplyResult(WriteOutcome.NOT_SENT, self._state, False, diff_offsets(plan.base.rgb, fresh.rgb),
+                               "nothing was written: the keyboard changed since the plan was prepared; prepare a new plan", None, True)
         try:
             receipt = dev.write_rgb(plan.target_rgb)
         except (TransportDisconnected, PartialWriteError) as e:  # a cut-off write is treated as a lost link with a possibly mixed state
@@ -249,7 +277,7 @@ class DeviceManager:
             self._unknown("device did not acknowledge the write")
             return ApplyResult(WriteOutcome.ABORTED, self._state, False, (), "no acknowledgement; the keyboard state is UNKNOWN", receipt)
         try:
-            after = dev.read_state()                              # the verifying read-back covered by the WRITE grant
+            after = dev.read_state()                              # verifying read-back (READ grant #2)
         except TransportDisconnected as e:
             self._link_lost(f"link lost during verification: {e}")
             return ApplyResult(WriteOutcome.ACKNOWLEDGED_UNVERIFIED, self._state, True, (),

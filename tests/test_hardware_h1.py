@@ -50,13 +50,19 @@ class Rig:
     def wg(self, plan):
         return self.auth.grant_write(f"SEND {plan.digest}", plan.target_rgb)
 
+    def ex(self, plan, wg, fresh=True, verify=True):
+        """execute_apply with its two READ grants (freshness read, verifying read) issued unless given."""
+        fr = self.rg() if fresh is True else fresh
+        vr = self.rg() if verify is True else verify
+        return self.mgr.execute_apply(plan, wg, fresh_read_grant=fr, verify_read_grant=vr)
+
     def plan_for(self, frame=FRAME):
         self.mgr.detect()
         return self.mgr.prepare_apply(frame, self.rg())
 
     def apply(self, frame=FRAME):
         p = self.plan_for(frame)
-        return p, self.mgr.execute_apply(p, self.wg(p))
+        return p, self.ex(p, self.wg(p))
 
     def expected(self):
         b = bytearray(default_rgb())
@@ -297,19 +303,26 @@ def test_ack_without_apply_is_not_verified():
 
 
 def test_readback_mismatch_after_a_real_write_is_reported_honestly():
-    r = Rig(FaultPlan().add(FaultKind.READBACK_MISMATCH, "read_state", nth=2, corrupt={3: 0x77}))
+    r = Rig(FaultPlan().add(FaultKind.READBACK_MISMATCH, "read_state", nth=3, corrupt={3: 0x77}))
     plan, res = r.apply()
     assert r.kb.rgb_bytes == plan.target_rgb                         # the device holds it, but we could not PROVE it
     assert res.outcome is WriteOutcome.VERIFICATION_FAILED and not res.verified and res.mismatched_offsets == (3,)
     assert r.mgr.state is S.UNKNOWN and r.mgr.verified_rgb is None
 
 
-def test_settings_block_change_fails_verification():
+def test_settings_block_change_during_the_write_fails_verification():
     r = Rig()
     plan = r.plan_for()
-    r.kb.settings[1] = 1                                              # something outside RGB changed under us
-    res = r.mgr.execute_apply(plan, r.wg(plan))
-    assert res.outcome is WriteOutcome.VERIFICATION_FAILED and r.mgr.state is S.UNKNOWN
+
+    class Sneaky(FakeDevice):
+        def read_state(self):
+            if self.keyboard.reads == 2:                              # third read = the verifying one: settings change under us
+                self.keyboard.settings[1] = 1
+            return super().read_state()
+    r.finder.open = lambda info: Sneaky(r.kb, r.plan, info)
+    r.mgr._device = Sneaky(r.kb, r.plan)
+    res = r.ex(plan, r.wg(plan))
+    assert res.outcome is WriteOutcome.VERIFICATION_FAILED and not res.verified and r.mgr.state is S.UNKNOWN
 
 
 def test_write_timeout_aborts_without_retry():
@@ -318,7 +331,7 @@ def test_write_timeout_aborts_without_retry():
     assert res.outcome is WriteOutcome.ABORTED and not res.acknowledged and not res.verified
     assert r.mgr.state is S.UNKNOWN and r.kb.write_attempts == 1       # no retry
     with pytest.raises(HardwareError, match="stale"):
-        r.mgr.execute_apply(plan, r.wg(plan))
+        r.ex(plan, r.wg(plan))
     assert r.kb.write_attempts == 1
 
 
@@ -344,10 +357,10 @@ def test_bad_acknowledgement_on_write():
 
 
 def test_verification_read_timeout_and_disconnect():
-    r = Rig(FaultPlan().add(FaultKind.TIMEOUT, "read_state", nth=2))
+    r = Rig(FaultPlan().add(FaultKind.TIMEOUT, "read_state", nth=3))
     plan, res = r.apply()
     assert res.outcome is WriteOutcome.ACKNOWLEDGED_UNVERIFIED and res.acknowledged and not res.verified and r.mgr.state is S.UNKNOWN
-    r = Rig(FaultPlan().add(FaultKind.DISCONNECT, "read_state", nth=2))
+    r = Rig(FaultPlan().add(FaultKind.DISCONNECT, "read_state", nth=3))
     plan, res = r.apply()
     assert res.outcome is WriteOutcome.ACKNOWLEDGED_UNVERIFIED and not res.verified and r.mgr.state is S.DISCONNECTED
 
@@ -379,15 +392,15 @@ def test_write_needs_a_valid_matching_single_use_grant():
     r = Rig()
     plan = r.plan_for()
     with pytest.raises(AuthorizationError):
-        r.mgr.execute_apply(plan, None)
+        r.ex(plan, None)
     with pytest.raises(AuthorizationError):
-        r.mgr.execute_apply(plan, r.rg())                            # a READ grant is not a WRITE grant
+        r.ex(plan, r.rg())                            # a READ grant is not a WRITE grant
     other = bytes(reversed(plan.target_rgb))
     with pytest.raises(AuthorizationError):
-        r.mgr.execute_apply(plan, r.auth.grant_write(f"SEND {write_digest(other)}", other))
+        r.ex(plan, r.auth.grant_write(f"SEND {write_digest(other)}", other))
     assert r.kb.write_attempts == 0
     g = r.wg(plan)
-    assert r.mgr.execute_apply(plan, g).verified
+    assert r.ex(plan, g).verified
     assert r.kb.write_attempts == 1
 
 
@@ -397,7 +410,7 @@ def test_expired_write_grant_is_refused():
     g = r.wg(plan)
     r.clock.t += 121
     with pytest.raises(AuthorizationError, match="expired"):
-        r.mgr.execute_apply(plan, g)
+        r.ex(plan, g)
     assert r.kb.write_attempts == 0
 
 
@@ -407,10 +420,10 @@ def test_reused_write_grant_is_refused():
     g = r.wg(plan)
     p2 = r.mgr.prepare_apply(Frame.black(128).with_colors({0: (9, 9, 9)}), r.rg())
     g2 = r.wg(p2)
-    assert r.mgr.execute_apply(p2, g2).verified
+    assert r.ex(p2, g2).verified
     p3 = r.mgr.prepare_apply(Frame.black(128).with_colors({0: (8, 8, 8)}), r.rg())
     with pytest.raises(AuthorizationError):
-        r.mgr.execute_apply(p3, g2)
+        r.ex(p3, g2)
     assert r.kb.write_attempts == 2
 
 
@@ -434,15 +447,15 @@ def test_stale_and_foreign_plans_are_refused():
     p1 = r.plan_for()
     r.mgr.read_state(r.rg())                                         # another read: p1 is stale now
     with pytest.raises(HardwareError, match="stale"):
-        r.mgr.execute_apply(p1, r.wg(p1))
+        r.ex(p1, r.wg(p1))
     p2 = r.mgr.prepare_apply(FRAME, r.rg())
     r.clock.t += 301
     with pytest.raises(HardwareError, match="expired"):
-        r.mgr.execute_apply(p2, r.wg(p2))
+        r.ex(p2, r.wg(p2))
     r2 = Rig()
     foreign = r2.plan_for()
     with pytest.raises(HardwareError, match="stale"):
-        r.mgr.execute_apply(foreign, r.wg(foreign))
+        r.ex(foreign, r.wg(foreign))
     assert r.kb.write_attempts == 0
 
 
@@ -452,7 +465,7 @@ def test_nothing_to_write_and_backup_failures_stop_before_any_write():
     plan = r.plan_for(snap_frame)
     assert not plan.changed
     with pytest.raises(HardwareError, match="nothing to write"):
-        r.mgr.execute_apply(plan, r.wg(plan))
+        r.ex(plan, r.wg(plan))
     r = Rig()
     r.mgr._backup_sink = lambda s: (_ for _ in ()).throw(OSError("disk full"))
     r.mgr.detect()
@@ -535,7 +548,7 @@ def test_a_fault_revokes_outstanding_grants():
     r = Rig(FaultPlan().add(FaultKind.TIMEOUT, "write_rgb"))
     plan = r.plan_for()
     spare = r.rg()
-    r.mgr.execute_apply(plan, r.wg(plan))
+    r.ex(plan, r.wg(plan))
     with pytest.raises(AuthorizationError):
         r.mgr.read_state(spare)
 
@@ -545,7 +558,7 @@ def test_manager_never_sends_after_a_failed_apply_without_new_authorization():
     plan, res = r.apply()
     n_ops = len(r.kb.ops)
     with pytest.raises(HardwareError):
-        r.mgr.execute_apply(plan, r.wg(plan))
+        r.ex(plan, r.wg(plan))
     assert len(r.kb.ops) == n_ops
 
 
@@ -570,7 +583,7 @@ def test_illegal_transitions_raise():
 def test_every_recorded_transition_is_legal_across_scenarios():
     scenarios = [FaultPlan(), FaultPlan().add(FaultKind.TIMEOUT, "write_rgb"), FaultPlan().add(FaultKind.DISCONNECT, "write_rgb"),
                  FaultPlan().add(FaultKind.ACK_WITHOUT_APPLY, "write_rgb"), FaultPlan().add(FaultKind.PARTIAL_WRITE, "write_rgb"),
-                 FaultPlan().add(FaultKind.BAD_ACK, "write_rgb"), FaultPlan().add(FaultKind.READBACK_MISMATCH, "read_state", nth=2)]
+                 FaultPlan().add(FaultKind.BAD_ACK, "write_rgb"), FaultPlan().add(FaultKind.READBACK_MISMATCH, "read_state", nth=3)]
     for plan in scenarios:
         r = Rig(plan)
         r.apply()

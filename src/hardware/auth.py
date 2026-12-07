@@ -7,7 +7,7 @@ guard against ACCIDENTS and a single audited place that issues permission, not a
   * a grant is SINGLE USE, EXPIRES (default 120 s), is bound to the issuing Authorizer, and is revoked by `revoke_all()` (the
     DeviceManager calls it on every disconnect or fault);
   * a WRITE grant is bound to the EXACT target buffer (typed digest + full SHA-256), so it cannot authorize any other write;
-    it covers the one write group and its verifying read-back, nothing else;
+    it covers the one write group only: the freshness read before it and the verifying read after it each need their own READ grant;
   * a READ grant is bound to the pinned read group (digest 744db02f, identical to the Stage scripts); AA 22 puts OUT packets on the wire;
   * RECOVER exists as a permission level so nothing else can pose as it, but NO issuer exists in this stage (recovery is a later,
     separately authorized stage; the existing offline `src/recovery.py` is not wired in).
