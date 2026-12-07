@@ -1,0 +1,280 @@
+"""H1: DeviceManager, the single gate between the application and a keyboard device.
+
+States (nothing happens by itself: the manager has no thread, timer, callback or exit hook; every transition is the result of an
+explicit call):
+
+    IDLE          created. NOTHING has been detected, read or written (this is the state at application startup).
+    ABSENT        detect() found no (or more than one) supported keyboard.
+    DETECTED      detect() found exactly one; nothing was opened, read or written.
+    SYNCED        a fresh authorized read (or a verified write) gives us a current snapshot.
+    UNKNOWN       a fault happened (timeout, bad acknowledgement, failed verification, ...): the device state is not known; a fresh
+                  authorized read is required. No write is possible from here.
+    DISCONNECTED  the link was lost. Reconnection only ever leads to DETECTED via an explicit detect(): never to a read or a write.
+
+Rules enforced here (each has an automated test):
+  * detect() is passive; read_state needs a READ grant (AA 22 puts OUT packets on the wire); writing needs a WRITE grant bound to the
+    exact target buffer; there is NO recovery operation in this class and nothing re-sends anything after a fault or a disconnect;
+  * apply is two-phase: prepare_apply (fresh read, translate, backup, show the plan) then execute_apply (WRITE grant, one write, one
+    verifying read-back). No retries;
+  * only ELIGIBLE keys are written (WritePolicy x DeviceProfile); every other byte is copied from the fresh read;
+  * "acknowledged" and "verified" are different facts (WriteOutcome). Only a byte-for-byte equal read-back is VERIFIED.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import Callable
+
+from ..devices import get_profile, registered_profile_ids
+from ..engine import Frame
+from ..protocol import ProtocolError
+from .auth import Authorizer, Permission, write_digest
+from .eligibility import FIRST_APPLY_POLICY, WritePolicy
+from .interfaces import (DeviceFinder, DeviceInfo, DeviceSnapshot, HardwareError, KeyboardDevice, PartialWriteError,
+                         TransportDisconnected, WriteOutcome, WriteReceipt)
+from .translator import FrameTranslator
+from .verify import check_only_allowed_changed, settings_unchanged, verify_readback
+
+PLAN_TTL_S = 300.0
+
+
+class ConnectionState(Enum):
+    IDLE = "idle"
+    ABSENT = "absent"
+    DETECTED = "detected"
+    SYNCED = "synced"
+    UNKNOWN = "unknown"
+    DISCONNECTED = "disconnected"
+
+
+S = ConnectionState
+ALLOWED_TRANSITIONS = {
+    S.IDLE: {S.DETECTED, S.ABSENT},
+    S.ABSENT: {S.ABSENT, S.DETECTED},
+    S.DETECTED: {S.DETECTED, S.ABSENT, S.SYNCED, S.UNKNOWN, S.DISCONNECTED},
+    S.SYNCED: {S.SYNCED, S.DETECTED, S.ABSENT, S.UNKNOWN, S.DISCONNECTED},
+    S.UNKNOWN: {S.UNKNOWN, S.DETECTED, S.ABSENT, S.SYNCED, S.DISCONNECTED},
+    S.DISCONNECTED: {S.DISCONNECTED, S.DETECTED, S.ABSENT},
+}
+
+
+@dataclass(frozen=True, eq=False)
+class ApplyPlan:
+    """What would be written, built from a FRESH read. Valid only until anything else happens to the manager."""
+    target_rgb: bytes
+    base: DeviceSnapshot
+    digest: str                    # the typed-confirmation digest of the write group
+    written_leds: tuple
+    ignored_leds: tuple
+    changed_offsets: tuple
+    eligible_offsets: frozenset
+    backup_ref: object             # whatever the backup sink returned: a backup exists before any write
+    created_at: float
+    epoch: int
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.changed_offsets)
+
+
+@dataclass(frozen=True)
+class ApplyResult:
+    outcome: WriteOutcome
+    state: ConnectionState
+    acknowledged: bool
+    mismatched_offsets: tuple = ()
+    message: str = ""
+    receipt: WriteReceipt | None = None
+
+    @property
+    def verified(self) -> bool:
+        """True ONLY for a byte-for-byte equal read-back. An acknowledgement never makes this True."""
+        return self.outcome is WriteOutcome.VERIFIED
+
+
+class DeviceManager:
+    def __init__(self, finder: DeviceFinder, authorizer: Authorizer, *, policy: WritePolicy = FIRST_APPLY_POLICY,
+                 backup_sink: Callable[[DeviceSnapshot], object] | None = None):
+        # Deliberately does nothing else: no detection, no open, no read, no write at construction.
+        self._finder = finder
+        self._auth = authorizer
+        self._policy = policy
+        self._backup_sink = backup_sink
+        self._state = S.IDLE
+        self._info: DeviceInfo | None = None
+        self._device: KeyboardDevice | None = None
+        self._snapshot: DeviceSnapshot | None = None
+        self._verified: bytes | None = None
+        self._plan: ApplyPlan | None = None
+        self._epoch = 0
+        self.last_error: str | None = None
+        self.transitions: list = []
+
+    # --- observation (never touches the device) --------------------------------------------------------------------
+    @property
+    def state(self) -> ConnectionState:
+        return self._state
+
+    @property
+    def info(self) -> DeviceInfo | None:
+        return self._info
+
+    @property
+    def snapshot(self) -> DeviceSnapshot | None:
+        """The last fresh read; None whenever the state is not SYNCED."""
+        return self._snapshot
+
+    @property
+    def verified_rgb(self) -> bytes | None:
+        """The buffer the keyboard was last PROVEN to hold by a read-back after our write (None after any fault or disconnect)."""
+        return self._verified
+
+    # --- internals --------------------------------------------------------------------------------------------------
+    def _set(self, new: ConnectionState, reason: str) -> None:
+        if new not in ALLOWED_TRANSITIONS[self._state]:
+            raise HardwareError(f"illegal state transition {self._state.value} -> {new.value} ({reason})")
+        self.transitions.append((self._state, new, reason))
+        self._state = new
+
+    def _drop_device(self) -> None:
+        dev, self._device = self._device, None
+        if dev is not None:
+            try:
+                dev.close()
+            except Exception:                         # closing a dead device must never raise into the caller
+                pass
+
+    def _lose_state(self) -> None:
+        self._snapshot = self._plan = self._verified = None
+        self._auth.revoke_all()
+
+    def _link_lost(self, reason: str) -> None:
+        self._drop_device()
+        self._lose_state()
+        self.last_error = reason
+        self._set(S.DISCONNECTED, reason)
+
+    def _unknown(self, reason: str) -> None:
+        self._lose_state()
+        self.last_error = reason
+        self._set(S.UNKNOWN, reason)
+
+    def _require_detected(self) -> None:
+        if self._state in (S.IDLE, S.ABSENT, S.DISCONNECTED) or self._info is None:
+            raise HardwareError(f"no detected device (state {self._state.value}): call detect() first")
+
+    # --- detection (passive) ----------------------------------------------------------------------------------------
+    def detect(self) -> ConnectionState:
+        """Explicit user action. Enumeration only: no device is opened, read or written, and any earlier snapshot is discarded."""
+        self._drop_device()
+        self._lose_state()
+        self._info = None
+        try:
+            found = [i for i in self._finder.find() if i.profile_id in registered_profile_ids()]
+        except HardwareError as e:
+            self.last_error = str(e)
+            self._set(S.ABSENT, "detection failed")
+            return self._state
+        if len(found) == 1:
+            self._info, self.last_error = found[0], None
+            self._set(S.DETECTED, "detected")
+        else:
+            self.last_error = None if not found else f"{len(found)} supported keyboards found; expected exactly one"
+            self._set(S.ABSENT, "none found" if not found else "ambiguous")
+        return self._state
+
+    # --- read (needs a READ grant) ---------------------------------------------------------------------------------
+    def read_state(self, read_grant) -> DeviceSnapshot:
+        self._require_detected()
+        self._auth.consume(read_grant, Permission.READ)            # raises before any device contact
+        try:
+            if self._device is None:
+                self._device = self._finder.open(self._info)
+            snap = self._device.read_state()
+        except TransportDisconnected as e:
+            self._link_lost(f"disconnected during read: {e}")
+            raise
+        except (HardwareError, ProtocolError) as e:
+            self._unknown(f"read failed: {e}")
+            raise
+        self._epoch += 1
+        self._plan = None
+        self._snapshot = snap
+        self.last_error = None
+        self._set(S.SYNCED, "fresh read")
+        return snap
+
+    # --- apply, phase 1: plan (fresh read + translate + backup) -----------------------------------------------------
+    def prepare_apply(self, frame: Frame, read_grant) -> ApplyPlan:
+        self._require_detected()
+        if self._backup_sink is None:
+            raise HardwareError("no backup sink configured: refusing to plan a write")
+        profile = get_profile(self._info.profile_id)
+        translator = FrameTranslator(profile, self._policy)         # validates the policy against the profile
+        if not isinstance(frame, Frame) or frame.led_count != profile.led_count:
+            raise HardwareError(f"frame must be a Frame of {profile.led_count} LEDs")
+        snap = self.read_state(read_grant)
+        res = translator.translate(frame, snap.rgb)
+        try:
+            ref = self._backup_sink(snap)
+        except Exception as e:
+            raise HardwareError(f"backup failed, nothing will be written: {e}") from e
+        plan = ApplyPlan(res.buffer, snap, write_digest(res.buffer), res.written_leds, res.ignored_leds, res.changed_offsets,
+                         res.eligible_offsets, ref, self._auth.now(), self._epoch)
+        self._plan = plan
+        return plan
+
+    # --- apply, phase 2: one write + one verifying read-back ------------------------------------------------------
+    def execute_apply(self, plan: ApplyPlan, write_grant) -> ApplyResult:
+        if plan is not self._plan or self._state is not S.SYNCED or plan.epoch != self._epoch:
+            raise HardwareError("plan is stale or not current: prepare a new one (it needs a fresh read)")
+        if self._auth.now() - plan.created_at > PLAN_TTL_S:
+            raise HardwareError("plan expired: prepare a new one")
+        if not plan.changed:
+            raise HardwareError("nothing to write: the target equals the keyboard's current buffer")
+        check_only_allowed_changed(plan.base.rgb, plan.target_rgb, plan.eligible_offsets)
+        self._auth.consume(write_grant, Permission.WRITE, target_rgb=plan.target_rgb)   # raises before any device contact
+        self._plan = None
+        self._epoch += 1
+        dev = self._device
+        try:
+            receipt = dev.write_rgb(plan.target_rgb)
+        except (TransportDisconnected, PartialWriteError) as e:  # a cut-off write is treated as a lost link with a possibly mixed state
+            self._link_lost(f"link lost during write: {e}")
+            return ApplyResult(WriteOutcome.ABORTED, self._state, False, (), f"write aborted, the keyboard may hold a PARTIAL state: {e}")
+        except (HardwareError, ProtocolError) as e:
+            self._unknown(f"write failed: {e}")
+            return ApplyResult(WriteOutcome.ABORTED, self._state, False, (), f"write failed, the keyboard state is UNKNOWN: {e}")
+        if not receipt.acknowledged:
+            self._unknown("device did not acknowledge the write")
+            return ApplyResult(WriteOutcome.ABORTED, self._state, False, (), "no acknowledgement; the keyboard state is UNKNOWN", receipt)
+        try:
+            after = dev.read_state()                              # the verifying read-back covered by the WRITE grant
+        except TransportDisconnected as e:
+            self._link_lost(f"link lost during verification: {e}")
+            return ApplyResult(WriteOutcome.ACKNOWLEDGED_UNVERIFIED, self._state, True, (),
+                               f"acknowledged but NOT verified (link lost): {e}", receipt)
+        except (HardwareError, ProtocolError) as e:
+            self._unknown(f"verification read failed: {e}")
+            return ApplyResult(WriteOutcome.ACKNOWLEDGED_UNVERIFIED, self._state, True, (),
+                               f"acknowledged but NOT verified: {e}", receipt)
+        check = verify_readback(plan.target_rgb, after.rgb)
+        if not check.ok or not settings_unchanged(plan.base.settings, after.settings):
+            why = check.detail or "settings block changed"
+            self._unknown(f"verification failed: {why}")
+            return ApplyResult(WriteOutcome.VERIFICATION_FAILED, self._state, True, check.mismatched_offsets,
+                               f"acknowledged but the read-back does NOT equal the target ({why}); the keyboard state is UNKNOWN", receipt)
+        self._snapshot, self._verified, self.last_error = after, plan.target_rgb, None
+        self._set(S.SYNCED, "write verified")
+        return ApplyResult(WriteOutcome.VERIFIED, self._state, True, (), "verified by read-back", receipt)
+
+    # --- link events and shutdown ------------------------------------------------------------------------------------
+    def notify_link_lost(self, reason: str = "link lost") -> None:
+        """For a caller that learns the keyboard is gone (e.g. a later hot-plug watcher). Sends nothing."""
+        if self._state in (S.IDLE, S.ABSENT, S.DISCONNECTED):
+            return
+        self._link_lost(reason)
+
+    def close(self) -> None:
+        """Release the device handle. Sends nothing, restores nothing."""
+        self._drop_device()

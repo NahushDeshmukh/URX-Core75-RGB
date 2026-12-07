@@ -1,0 +1,16 @@
+"""LayerLight hardware abstraction (H0 + H1): interfaces, frame translation, verification, authorization, a fake device and the
+DeviceManager state machine. OFFLINE ONLY in this stage: nothing here imports `hid`, enumerates devices or sends a packet.
+
+The existing flat protocol/transport/Stage modules are used (never copied or changed); the engine, models, app, devices and GUI do not
+import this package. Importing it has no side effects on any device.
+"""
+from .auth import AuthorizationError, Authorizer, Grant, Permission, read_digest, write_digest
+from .eligibility import FIRST_APPLY_POLICY, MappingStatus, PolicyError, WritePolicy, mapping_status
+from .fake import (FakeDevice, FakeFinder, FakeKeyboard, Fault, FaultKind, FaultPlan, SimTransport, default_rgb)
+from .interfaces import (BadAcknowledgement, DeviceFinder, DeviceInfo, DeviceSnapshot, HardwareError, KeyboardDevice,
+                         PartialWriteError, Transport, TransportDisconnected, TransportFault, TransportTimeout, WriteOutcome,
+                         WriteReceipt)
+from .manager import ALLOWED_TRANSITIONS, ApplyPlan, ApplyResult, ConnectionState, DeviceManager
+from .translator import FrameTranslator, TranslationError, TranslationResult
+from .verify import (VerificationError, VerificationResult, check_only_allowed_changed, diff_leds, diff_offsets, settings_unchanged,
+                     verify_readback)
