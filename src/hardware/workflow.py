@@ -12,6 +12,10 @@ Hard rules (each has a test):
   * the proposed frame is captured once, at Review time, together with an opaque scene/mode token. Anything that changes the token (a scene
     edit, a preview-mode change) invalidates the plan; applying an invalidated plan is impossible;
   * after ANY apply attempt the workflow drops its plan: another apply needs a new Review, which is a fresh authorized read;
+  * H4.1: every action (Read, Review, Apply) runs in its OWN simulated session with an exact packet budget (11 / 11 / 33), opened by the
+    manager through `SimUrx75Finder.open(info, budget=...)` and closed when the action ends. The simulation control `cap` is the
+    simulated transport LIMIT: no session may carry more than min(budget, cap). An Apply that the limit cannot carry is refused by the
+    manager's pre-flight gate before any AA 23 (view kind "budget_refused");
   * nothing happens by itself: no timers, threads, startup reads, retries or recovery.
 """
 from __future__ import annotations
@@ -26,14 +30,20 @@ from ..engine import Frame
 from .auth import Authorizer, read_digest
 from .eligibility import FIRST_APPLY_POLICY, MappingStatus, mapping_status
 from .fake import FakeKeyboard, FaultKind, FaultPlan, SimTransport, default_rgb
-from .interfaces import (DeviceFinder, DeviceInfo, DeviceSnapshot, HardwareError, KeyboardDevice, PartialWriteError, WriteOutcome, WriteReceipt)
+from .interfaces import (DeviceFinder, DeviceInfo, DeviceSnapshot, HardwareError, KeyboardDevice, PartialWriteError, TransportDisconnected,
+                         WriteOutcome, WriteReceipt)
 from .manager import ApplyPlan, ConnectionState, DeviceManager
 from .urx75 import URX75_INFO, Urx75Device
 
 DEVICE_NAME = "URX Core75 SE (Simulated)"
-CAP_CHOICES = (40, 44, 100)
-DEFAULT_CAP = 100                     # ideal simulated session; the REAL transport allows 40 (unresolved, see HANDOFF)
-APPLY_PACKETS = 33                    # freshness read 11 + write 11 + verifying read 11
+# H4.1: every operation opens its OWN session with an exact budget (derived from the validated protocol groups, see URX75_INFO):
+READ_PACKETS = URX75_INFO.read_budget          # 11: Read Device and Review each get one read
+APPLY_PACKETS = URX75_INFO.apply_budget        # 33: Apply = freshness read 11 + write 11 + verifying read 11, in ONE session
+# The simulated TRANSPORT LIMIT is an upper bound on what any one session may carry (a simulated transport that grants less than the manager
+# asks for). 100 = no extra limit; 40 = today's real default cap (no longer a problem: no session needs more than 33); 30 and 22 are too small
+# for an apply and show the pre-flight gate refusing before any AA 23.
+CAP_CHOICES = (100, 40, 30, 22)
+DEFAULT_CAP = 100
 S = ConnectionState
 
 
@@ -85,13 +95,14 @@ class ReviewView:
     source: str             # "Composite" / "Base"
     captured_at: float
     frame_sha256: str
-    packets_needed: int
-    cap: int
-    packets_used: int
+    apply_budget: int       # packets the Apply session will ask for (freshness read + write + verifying read)
+    cap: int                # the simulated transport limit per session
+    review_packets: int     # packets THIS Review's own session used
 
     @property
-    def would_exceed_cap(self) -> bool:
-        return self.packets_used + self.packets_needed > self.cap
+    def cap_too_small(self) -> bool:
+        """True if the simulated transport would grant the Apply session fewer packets than it needs: the apply would be refused before AA 23."""
+        return self.cap < self.apply_budget
 
     @property
     def changes_anything(self) -> bool:
@@ -125,10 +136,11 @@ class DeviceStatus:
     last_read: str
     verification: str
     verification_level: str
-    cap: int
-    cap_pending: int | None
-    packets_used: int
-    session_open: bool
+    cap: int                # simulated transport limit per session
+    session_kind: str       # the last operation session: "Read" / "Review" / "Apply" ("" = none yet)
+    session_budget: int     # packets that session asked for (0 = none yet)
+    session_packets: int    # packets it actually sent
+    session_limit: int      # what the simulated transport granted it (min(budget, cap))
     detail: str
     armed_fault: SimFault | None
     has_plan: bool
@@ -165,6 +177,10 @@ class _RecordingDevice(KeyboardDevice):
     def info(self) -> DeviceInfo:
         return self._inner.info
 
+    @property
+    def packets_remaining(self) -> int | None:
+        return self._inner.packets_remaining              # the manager's pre-flight gate must see the real session's budget
+
     def read_state(self) -> DeviceSnapshot:
         return self._inner.read_state()
 
@@ -180,11 +196,13 @@ class _RecordingDevice(KeyboardDevice):
 
 
 class SimUrx75Finder(DeviceFinder):
-    """Opens an `Urx75Device` over a NEW `SimTransport` (cap read at open time) on the shared simulated keyboard. Simulation only."""
+    """Opens an `Urx75Device` over a NEW `SimTransport` for EVERY operation session, on the shared simulated keyboard. Simulation only.
+    The transport's packet cap is the session `budget` the manager asked for, further limited by `cap` (the simulated transport limit)."""
 
     def __init__(self, keyboard: FakeKeyboard, plan: FaultPlan, cap: int):
         self.keyboard, self.plan, self.cap = keyboard, plan, cap
         self.transports: list = []
+        self.budgets: list = []                 # the budget each operation session asked for, in order
         self.partial_writes: list = []          # every PartialWriteError the adapter raised (structured evidence of a possible partial state)
         self.find_calls = self.open_calls = 0
 
@@ -192,9 +210,12 @@ class SimUrx75Finder(DeviceFinder):
         self.find_calls += 1
         return [URX75_INFO] if self.keyboard.connected else []
 
-    def open(self, info: DeviceInfo) -> KeyboardDevice:
+    def open(self, info: DeviceInfo, *, budget: int | None) -> KeyboardDevice:
         self.open_calls += 1
-        tp = SimTransport(self.keyboard, self.plan, self.cap)
+        if not self.keyboard.connected:
+            raise TransportDisconnected("no simulated device to open (it is unplugged)")
+        self.budgets.append(budget)
+        tp = SimTransport(self.keyboard, self.plan, self.cap if budget is None else min(budget, self.cap))
         self.transports.append(tp)
         return _RecordingDevice(Urx75Device(tp), self.partial_writes)
 
@@ -209,7 +230,6 @@ class DeviceWorkflow:
         self.profile = profile or get_profile(URX_CORE75_SE_ID)
         self._wall = wall_clock
         self._cap = self._check_cap(cap)
-        self._cap_pending: int | None = None
         self._fresh_keyboard()
         self.auth = CountingAuthorizer(clock)
         self._backups: list = []
@@ -222,7 +242,7 @@ class DeviceWorkflow:
         self._last_read: str = "not read yet"
         self._device_colors: dict | None = None
         self._last_apply: ApplyView | None = None
-        self._last_session_packets = 0
+        self._last_session: tuple = ("", 0, 0, 0)      # (kind, budget asked, packets sent, limit granted) of the last operation session
 
     # --- simulation internals ---------------------------------------------------------------------------------------------
     def _fresh_keyboard(self) -> None:
@@ -254,16 +274,9 @@ class DeviceWorkflow:
         return self._cap
 
     def set_cap(self, cap: int) -> None:
-        """Simulation-only. Takes effect when the NEXT simulated session is opened (an open session keeps its own cap)."""
-        cap = self._check_cap(cap)
-        if cap == self._cap:
-            self._cap_pending = None
-            return
-        if self._session_transport() is None:
-            self._cap = self.finder.cap = cap
-            self._cap_pending = None
-        else:
-            self._cap_pending = cap
+        """Simulation-only: the transport limit for every FUTURE operation session. No session is ever held open between actions, so it
+        takes effect at once and no earlier action can influence a later session's budget."""
+        self._cap = self.finder.cap = self._check_cap(cap)
 
     def arm_fault(self, fault: SimFault | None) -> None:
         if fault is not None and not isinstance(fault, SimFault):
@@ -286,17 +299,17 @@ class DeviceWorkflow:
         """Simulation-only: a brand-new simulated keyboard (synthetic contents), manager and grants. Not a hardware restore."""
         self.manager.disconnect()
         self._fresh_keyboard()
-        self.finder.cap = self._cap_pending or self._cap
-        self._cap, self._cap_pending = self.finder.cap, None
         self.manager = DeviceManager(self.finder, self.auth, backup_sink=self._backup_sink)
         self.auth.revoke_all()
         self._drop_plan("")
         self._armed = None
-        self._last_read, self._device_colors, self._last_apply, self._last_session_packets = "not read yet", None, None, 0
+        self._last_read, self._device_colors, self._last_apply, self._last_session = "not read yet", None, None, ("", 0, 0, 0)
 
-    def _session_transport(self):
-        tp = self.finder.transports[-1] if self.finder.transports else None
-        return tp if tp is not None and not tp.closed else None
+    def _note_session(self, kind: str, opened_before: int) -> None:
+        """Remember the operation session that the action just finished (if it opened one): kind, budget asked, packets sent, limit granted."""
+        if len(self.finder.transports) > opened_before:
+            tp = self.finder.transports[-1]
+            self._last_session = (kind, self.finder.budgets[-1], len(tp.sent), tp.max_packets)
 
     # --- lifecycle --------------------------------------------------------------------------------------------------------
     def connect(self) -> ActionResult:
@@ -309,16 +322,10 @@ class DeviceWorkflow:
         return ActionResult(False, self.manager.last_error or "No simulated keyboard found (it is unplugged).")
 
     def disconnect(self) -> ActionResult:
-        self._remember_session()
         self.manager.disconnect()
         self._drop_plan("")
         self._device_colors = None
         return ActionResult(True, "Disconnected by user. Nothing is known about the keyboard's state until a new read.")
-
-    def _remember_session(self) -> None:
-        tp = self.finder.transports[-1] if self.finder.transports else None
-        if tp is not None:
-            self._last_session_packets = len(tp.sent)
 
     # --- read -------------------------------------------------------------------------------------------------------------
     def read_device(self, phrase: str | None) -> ActionResult:
@@ -328,13 +335,15 @@ class DeviceWorkflow:
             return ActionResult(False, "Connect first: there is no detected simulated keyboard.")
         self._drop_plan("A new read replaced the previous plan.")
         self._install_read_fault()
+        opened = len(self.finder.transports)
         try:
             snap = self.manager.read_state(self.auth.grant_read(phrase))
         except (HardwareError, ValueError) as e:
             self._device_colors = None
             self._last_read = f"FAILED at {self._clock_text()}: {e}"
-            self._remember_session()
+            self._note_session("Read", opened)
             return ActionResult(False, f"Read failed ({type(e).__name__}): {e}")
+        self._note_session("Read", opened)
         self._device_colors = self._colors_of(snap.rgb)
         self._last_read = f"OK at {self._clock_text()} (buffer {snap.rgb_sha256[:8]})"
         return ActionResult(True, "Read complete: the simulated device colours are shown.")
@@ -359,13 +368,15 @@ class DeviceWorkflow:
             return ActionResult(False, "Connect first: there is no detected simulated keyboard.")
         self._drop_plan("")
         self._install_read_fault()
+        opened = len(self.finder.transports)
         try:
             plan = self.manager.prepare_apply(frame, self.auth.grant_read(phrase))
         except (HardwareError, ValueError) as e:
             self._device_colors = None
             self._last_read = f"FAILED at {self._clock_text()}: {e}"
-            self._remember_session()
+            self._note_session("Review", opened)
             return ActionResult(False, f"Review failed ({type(e).__name__}): {e}")
+        self._note_session("Review", opened)
         self._device_colors = self._colors_of(plan.base.rgb)
         self._last_read = f"OK at {self._clock_text()} (buffer {plan.base.rgb_sha256[:8]})"
         self._plan, self._token = plan, token
@@ -388,12 +399,10 @@ class DeviceWorkflow:
         unmapped = [i for i in range(p.led_count) if p.key_for_led(i) is None]
         off = p.translation.offset_for_led
         preserved = sum(1 for i in unmapped if target[off(i, p.led_count): off(i, p.led_count) + 3] == base[off(i, p.led_count): off(i, p.led_count) + 3])
-        tp = self._session_transport()
         return ReviewView(plan.digest, tuple(rows), sum(r.kind is RowKind.WILL_CHANGE for r in rows), sum(r.kind is RowKind.UNCHANGED for r in rows),
                           sum(r.kind is RowKind.NOT_WRITABLE for r in rows), preserved, len(unmapped),
                           tuple(r.key_id for r in rows if r.kind is RowKind.WILL_CHANGE), source, self._wall(),
-                          hashlib.sha256(frame.data).hexdigest(), APPLY_PACKETS, tp.max_packets if tp else self._cap,
-                          len(tp.sent) if tp else 0)
+                          hashlib.sha256(frame.data).hexdigest(), APPLY_PACKETS, self._cap, self._last_session[2])
 
     @property
     def review_view(self) -> ReviewView | None:
@@ -434,16 +443,17 @@ class DeviceWorkflow:
         self._install_write_fault(plan)
         self._plan, self._review, self._token = None, None, None          # consumed from here on, whatever happens
         mark = len(self.finder.partial_writes)
+        opened = len(self.finder.transports)
         self._plan_note = "The previous plan was used; review again before another apply."
         try:
             wg = self.auth.grant_write(typed, plan.target_rgb)
             res = self.manager.execute_apply(plan, wg, fresh_read_grant=self.auth.grant_read(self.read_phrase),
                                              verify_read_grant=self.auth.grant_read(self.read_phrase))
         except HardwareError as e:
-            self._remember_session()
+            self._note_session("Apply", opened)
             return self._record(ApplyView("not_sent", "Nothing was sent", str(e), "warn", None, self.manager.state, False, False, False, self._wall()))
         self._armed = None
-        self._remember_session()
+        self._note_session("Apply", opened)
         view = self._view_of(res, self.finder.partial_writes[mark:])
         if res.verified:
             self._device_colors = self._colors_of(self.manager.verified_rgb)
@@ -506,6 +516,10 @@ class DeviceWorkflow:
             return ApplyView(kind, head, detail, "bad", **common)
         if res.stale:
             return ApplyView("stale", "Plan was stale: nothing written", res.message, "warn", **common)
+        if res.budget_refused:                               # structured flag from the manager's pre-flight gate (no message is parsed)
+            return ApplyView("budget_refused", "Refused before the write: not enough packets in the session",
+                             f"No AA 23 was sent and nothing was changed. The keyboard still holds the state you reviewed (the freshness "
+                             f"read confirmed it). {res.message}. Review again after raising the transport limit.", "warn", **common)
         return ApplyView("not_sent", "Nothing was written", res.message, "warn", **common)
 
     @property
@@ -536,10 +550,9 @@ class DeviceWorkflow:
             ver, vl = "Was verified; the device state is no longer current", "idle"
         else:
             ver, vl = f"Not verified: {la.headline}", "bad" if la.severity == "bad" else "warn"
-        tp = self._session_transport()
-        return DeviceStatus(DEVICE_NAME, True, st, conn, cl, sync, sl, self._last_read, ver, vl,
-                            tp.max_packets if tp else self._cap, self._cap_pending, len(tp.sent) if tp else self._last_session_packets,
-                            tp is not None, self.manager.last_error or "", self._armed, self._plan is not None, self._plan_note)
+        kind, budget, sent, limit = self._last_session
+        return DeviceStatus(DEVICE_NAME, True, st, conn, cl, sync, sl, self._last_read, ver, vl, self._cap, kind, budget, sent, limit,
+                            self.manager.last_error or "", self._armed, self._plan is not None, self._plan_note)
 
     def close(self) -> None:
         self.manager.close()

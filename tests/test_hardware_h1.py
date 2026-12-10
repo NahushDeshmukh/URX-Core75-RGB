@@ -319,8 +319,7 @@ def test_settings_block_change_during_the_write_fails_verification():
             if self.keyboard.reads == 2:                              # third read = the verifying one: settings change under us
                 self.keyboard.settings[1] = 1
             return super().read_state()
-    r.finder.open = lambda info: Sneaky(r.kb, r.plan, info)
-    r.mgr._device = Sneaky(r.kb, r.plan)
+    r.finder.open = lambda info, *, budget: Sneaky(r.kb, r.plan, info)      # operation sessions: the apply opens its OWN device
     res = r.ex(plan, r.wg(plan))
     assert res.outcome is WriteOutcome.VERIFICATION_FAILED and not res.verified and r.mgr.state is S.UNKNOWN
 

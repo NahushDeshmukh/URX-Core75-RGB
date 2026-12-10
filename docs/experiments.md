@@ -194,3 +194,7 @@ Capture one more URX HUB session where only the Esc key is changed with HUB's no
 
 ## 2026-12-06: GUI Step 1 (software only)
 - Layout built from the reference image (81 keys + knob element), `src/app/` application layer, `gui/` PySide6 editor, 110 new tests; 599 total pass in the venv. HID never opened, nothing sent.
+
+## 2026-12-11: H4.0 capture scan + H4.1 per-operation sessions (offline / simulation only)
+- H4.0: `analysis/scan_read_groups.py` scanned all 23 captures read-only (hashes identical before and after): the only group shape containing AA 22 is `AA 10, AA 14 x2, AA 22 x7, AA 11` (4 groups, 28 packets); no bare AA 22 read exists. Verdict INCONCLUSIVE for any shorter read; the validated read stays. Recorded in `docs/protocol.md`.
+- H4.1: the manager opens one session per authorized operation (budgets 11 / 11 / 33 from the adapter's declared costs) and gates the write on `packets_remaining >= 22` before any AA 23 (NOT_SENT, state SYNCED, fails closed). While implementing, the first workflow run exposed a real gap that the gate caught by failing closed: the recording wrapper did not forward `packets_remaining`; fixed and pinned. Mutation check: disabling the gate fails 13 tests. Full suite 1417 pass. No hardware, no HID, no packets; `hid_device.py`, `Mi01Transport` and its cap, protocol builders, captures, backups, Stage and recovery code untouched; `PHYSICAL_TRANSPORT_APPROVED` and `LIVE_RECOVERY_APPROVED` still False. H4.2 not started.

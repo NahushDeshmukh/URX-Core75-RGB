@@ -17,7 +17,7 @@ from src.controller import build_modified, commit_step, read_state_step, write_r
 from src.engine import Frame
 from src.hardware import (SIM_DEFAULT_MAX_PACKETS, ALLOWED_TRANSPORT_TYPES, PHYSICAL_TRANSPORT_APPROVED, AuthorizationError, Authorizer,
                           BadAcknowledgement, ConnectionState, DeviceFinder, DeviceManager, FakeKeyboard, FaultKind, FaultPlan,
-                          HardwareError, PacketCapReached, PartialWriteError, SimTransport, TransportDisconnected, TransportNotApproved,
+                          HardwareError, InsufficientPacketBudget, PacketCapReached, PartialWriteError, SimTransport, TransportDisconnected, TransportNotApproved,
                           TransportTimeout, Urx75Device, WriteOutcome, WriteReceipt, URX75_INFO)
 from src.key_mapping import lookup
 from src.protocol import (CMD_BEGIN, CMD_END, CMD_READ_RGB, CMD_READ_SETTINGS, CMD_WRITE_RGB, CMD_WRITE_SETTINGS, ProtocolError,
@@ -294,12 +294,38 @@ def test_partial_bytes_inside_a_chunk():
     assert kb.chunks_applied == 1 and kb.rgb_bytes[56:66] != STAGE0.data[56:66] and kb.rgb_bytes[66:112] == STAGE0.data[66:112]
 
 
-def test_packet_cap_hit_inside_a_write_is_a_partial_write():
-    kb, plan, tp, dev = rig(cap=11 + 5)                    # read (11) + AA10, AA14 x2, AA23 x2 = 16 packets
+def test_adapter_never_starts_a_write_the_session_cannot_finish():
+    """H4.1 defence in depth: with fewer packets left than the write group needs, NOTHING is sent (no AA 10, no AA 23) and the device stays
+    usable. This is what turns a too-small budget into 'not sent' instead of a partial write."""
+    kb, plan, tp, dev = rig(cap=11 + 5)                    # read (11) + only 5 packets left; the write group needs 11
     dev.read_state()
+    assert dev.packets_remaining == 5
+    with pytest.raises(InsufficientPacketBudget):
+        dev.write_rgb(STAGE1_TARGET.data)
+    assert len(tp.sent) == 11 and CMD_WRITE_RGB not in cmds(tp.sent) and kb.chunks_applied == 0 and kb.rgb_bytes == STAGE0.data
+    with pytest.raises(PacketCapReached):                                        # not poisoned ('unusable'): it was refused, not interrupted
+        dev.read_state()
+
+
+def test_a_cap_that_appears_inside_a_write_is_still_a_partial_write():
+    """If the transport's limit shrinks AFTER the write started (the pre-check passed), D1 still applies: any failure after the first AA 23
+    is a PartialWriteError."""
+    kb, plan, tp, dev = rig(cap=40)
+    dev.read_state()
+    orig, n23 = tp.exchange, [0]
+
+    def squeeze(pkt):
+        if pkt[1] == CMD_WRITE_RGB:
+            n23[0] += 1
+            if n23[0] == 3:
+                tp.max_packets = len(tp.sent)                                    # the cap is hit exactly here
+        return orig(pkt)
+    tp.exchange = squeeze
     with pytest.raises(PartialWriteError) as ei:
         dev.write_rgb(STAGE1_TARGET.data)
-    assert isinstance(ei.value.__cause__, PacketCapReached) and ei.value.chunks_applied == 2 and len(tp.sent) == 16
+    assert isinstance(ei.value.__cause__, PacketCapReached) and ei.value.chunks_applied == 2 and CMD_WRITE_RGB in cmds(tp.sent)
+    with pytest.raises(HardwareError, match="unusable"):
+        dev.read_state()
 
 
 # ================================================================== 6. acknowledged != applied != verified
@@ -487,19 +513,21 @@ class Clock:
 
 
 class Urx75SimFinder(DeviceFinder):
-    """Test-local finder: opens an Urx75Device over ONE SimTransport per open() call."""
+    """Test-local finder: opens an Urx75Device over a NEW SimTransport per open() call (= per operation session, H4.1). The transport's
+    cap is the session `budget` the manager asked for, further limited by `cap` (a simulated transport that grants less than asked)."""
 
     def __init__(self, kb, plan, cap):
         self.kb, self.plan, self.cap = kb, plan, cap
-        self.transports, self.find_calls, self.open_calls = [], 0, 0
+        self.transports, self.budgets, self.find_calls, self.open_calls = [], [], 0, 0
 
     def find(self):
         self.find_calls += 1
         return [URX75_INFO]
 
-    def open(self, info):
+    def open(self, info, *, budget):
         self.open_calls += 1
-        tp = SimTransport(self.kb, self.plan, self.cap)
+        self.budgets.append(budget)
+        tp = SimTransport(self.kb, self.plan, min(budget, self.cap))
         self.transports.append(tp)
         return Urx75Device(tp)
 
@@ -510,7 +538,7 @@ def frame_for(target: RgbBuffer) -> Frame:
 
 
 class Mgr:
-    def __init__(self, cap=44, plan=None, rgb=None):
+    def __init__(self, cap=100, plan=None, rgb=None):
         self.kb = FakeKeyboard(STAGE0.data if rgb is None else rgb, SETTINGS0)
         self.plan_faults = plan if plan is not None else FaultPlan()
         self.finder = Urx75SimFinder(self.kb, self.plan_faults, cap)
@@ -519,8 +547,9 @@ class Mgr:
         self.mgr = DeviceManager(self.finder, self.auth, backup_sink=lambda snap: self.backups.append(snap) or f"b{len(self.backups)}")
 
     @property
-    def tp(self):
-        return self.finder.transports[0]
+    def sent(self):
+        """Every packet that reached the simulated keyboard, in order, across all operation sessions."""
+        return [p for t in self.finder.transports for p in t.sent]
 
     def rg(self):
         return self.auth.grant_read(f"READ {READ_DIGEST}")
@@ -535,51 +564,61 @@ class Mgr:
                                       verify_read_grant=self.rg() if verify is True else verify)
 
 
-def test_full_apply_needs_44_packets_and_is_verified_only_with_a_44_cap():
-    m = Mgr(cap=44)
+def test_full_apply_is_44_packets_in_two_operation_sessions_and_is_verified():
+    m = Mgr()
     p = m.prepare()
     assert p.digest == STAGE1_WRITE_DIGEST and p.written_leds == (A_LED,)
     res = m.execute(p)
-    sent = m.tp.sent
-    assert len(sent) == 44
+    sent = m.sent
+    assert len(sent) == 44 and [len(t.sent) for t in m.finder.transports] == [11, 33]          # Review (11), then Apply (33)
+    assert m.finder.budgets == [11, 33] and all(t.closed for t in m.finder.transports)         # explicit budgets; every session closed
     groups = [sent[i:i + 11] for i in range(0, 44, 11)]
     assert [digest(g) for g in groups] == [READ_DIGEST, READ_DIGEST, STAGE1_WRITE_DIGEST, READ_DIGEST]
     assert res.outcome is WriteOutcome.VERIFIED and res.verified and res.acknowledged
     assert m.kb.rgb_bytes == STAGE1_TARGET.data and m.mgr.verified_rgb == STAGE1_TARGET.data and m.mgr.state is S.SYNCED
 
 
-def test_default_40_packet_cap_makes_the_44_packet_apply_unverified_not_silently_successful():
+def test_the_real_default_40_cap_does_not_block_an_apply_any_more():
+    """Each session needs at most 33 packets, so even a transport limited to today's 40 completes and VERIFIES the apply."""
     m = Mgr(cap=SIM_DEFAULT_MAX_PACKETS)
+    res = m.execute(m.prepare())
+    assert res.outcome is WriteOutcome.VERIFIED and res.verified and m.mgr.state is S.SYNCED
+    assert max(len(t.sent) for t in m.finder.transports) == 33 <= SIM_DEFAULT_MAX_PACKETS
+    assert m.kb.rgb_bytes == STAGE1_TARGET.data
+
+
+@pytest.mark.parametrize("cap,left", [(32, 21), (30, 19), (22, 11), (11, 0)])
+def test_a_session_that_cannot_carry_write_and_verification_is_refused_before_any_aa23(cap, left):
+    """Pre-flight gate: the freshness read succeeds (read-only), then, with fewer than 22 packets left, NOTHING of the write is sent."""
+    m = Mgr(cap=cap)
     p = m.prepare()
     res = m.execute(p)
-    assert len(m.tp.sent) == 40                                                    # the cap really stopped the verification read
-    assert m.kb.rgb_bytes == STAGE1_TARGET.data                                    # the write itself DID happen ...
-    assert res.outcome is WriteOutcome.ACKNOWLEDGED_UNVERIFIED and res.acknowledged and not res.verified       # ... but is NOT verified
-    assert m.mgr.verified_rgb is None and m.mgr.state is S.UNKNOWN and "cap" in m.mgr.last_error
+    assert res.outcome is WriteOutcome.NOT_SENT and not res.acknowledged and not res.verified and res.receipt is None
+    assert f"has {left} packets left" in res.message and "need 22" in res.message
+    assert m.mgr.state is S.SYNCED and m.mgr.state is not S.UNKNOWN              # the freshness read proved the keyboard still holds the base
+    assert CMD_WRITE_RGB not in cmds(m.sent) and len(m.finder.transports[-1].sent) == 11      # only the freshness read; not even the write's AA 10
+    assert len(m.sent) == 22 and m.kb.chunks_applied == 0 and m.kb.write_attempts == 0 and m.kb.rgb_bytes == STAGE0.data
+    assert m.mgr.snapshot is not None and m.mgr.snapshot.rgb == STAGE0.data and m.mgr.verified_rgb is None
+    assert m.auth.outstanding == 0 and all(t.closed for t in m.finder.transports)
+    assert m.finder.open_calls == 2                                               # no retry, no second apply session
 
 
-@pytest.mark.parametrize("cap,outcome,written", [(33, WriteOutcome.ACKNOWLEDGED_UNVERIFIED, True),     # Stage-script sized: no verify read
-                                                 (22, WriteOutcome.ABORTED, False),                     # cap hits at the write's AA 10
-                                                 (11, WriteOutcome.NOT_SENT, False)])                   # cap hits at the freshness read
-def test_smaller_caps_never_report_success(cap, outcome, written):
-    m = Mgr(cap=cap)
-    p = m.prepare() if cap > 11 else None
-    if p is None:
-        m.mgr.detect()
-        p = m.mgr.prepare_apply(frame_for(STAGE1_TARGET), m.rg())
+def test_a_failure_before_the_gate_is_unknown_but_still_sends_no_aa23():
+    m = Mgr(plan=FaultPlan().add(FaultKind.TIMEOUT, "AA22", nth=10))             # the freshness read itself dies inside its AA 22 run
+    p = m.prepare()
     res = m.execute(p)
-    assert res.outcome is outcome and not res.verified
-    assert (m.kb.rgb_bytes == STAGE1_TARGET.data) is written
-    assert len(m.tp.sent) == cap
+    assert res.outcome is WriteOutcome.NOT_SENT and m.mgr.state is S.UNKNOWN and CMD_WRITE_RGB not in cmds(m.sent)
+    assert m.kb.chunks_applied == 0
 
 
-def test_second_prepare_on_a_spent_session_fails_without_sending():
-    m = Mgr(cap=44)
+def test_every_operation_opens_a_fresh_session_so_a_second_apply_flow_just_works():
+    """The old design spent one shared 44-packet session; now a second Review after an apply opens a new 11-packet session."""
+    m = Mgr()
     assert m.execute(m.prepare()).verified
-    with pytest.raises(PacketCapReached):
-        m.mgr.prepare_apply(frame_for(STAGE2_TARGET), m.rg())
-    assert len(m.tp.sent) == 44 and m.mgr.state is S.UNKNOWN
-    assert m.kb.rgb_bytes == STAGE1_TARGET.data
+    again = m.mgr.prepare_apply(frame_for(STAGE2_TARGET), m.rg())
+    assert [len(t.sent) for t in m.finder.transports] == [11, 33, 11] and m.finder.budgets == [11, 33, 11]
+    assert again.base_sha256 == hashlib.sha256(STAGE1_TARGET.data).hexdigest() and m.mgr.state is S.SYNCED
+    assert m.mgr.snapshot.rgb == STAGE1_TARGET.data                              # the snapshot comes from the NEW read, not the old session
 
 
 def test_acknowledged_but_not_applied_is_verification_failed_through_the_manager():
@@ -604,8 +643,8 @@ def _assert_partial_common(m, res, aa23_sent):
     assert res.outcome is WriteOutcome.ABORTED and not res.acknowledged and not res.verified and res.receipt is None
     assert "PARTIAL STATE POSSIBLE" in res.message and res.state is m.mgr.state
     assert m.mgr.state is not S.SYNCED and m.mgr.snapshot is None and m.mgr.verified_rgb is None
-    assert m.plan_faults.count("AA23") == aa23_sent == cmds(m.tp.sent).count(CMD_WRITE_RGB)       # nothing resent, no retry
-    assert m.tp.sent[-1][1] == CMD_WRITE_RGB and len(m.tp.sent) == 22 + 3 + aa23_sent           # 2 reads + AA10/AA14x2 + chunks, then stop
+    assert m.plan_faults.count("AA23") == aa23_sent == cmds(m.sent).count(CMD_WRITE_RGB)       # nothing resent, no retry
+    assert m.sent[-1][1] == CMD_WRITE_RGB and len(m.sent) == 22 + 3 + aa23_sent           # 2 reads + AA10/AA14x2 + chunks, then stop
     assert m.auth.outstanding == 0                                                              # every outstanding grant revoked
 
 
@@ -627,7 +666,7 @@ def test_failure_on_the_closing_aa11_is_unknown_with_the_partial_warning():
     m = Mgr(plan=FaultPlan().add(FaultKind.TIMEOUT, "AA11", nth=3))          # AA 11 of: read, fresh read, then the write group
     res = m.execute(m.prepare())
     assert m.mgr.state is S.UNKNOWN and "PARTIAL STATE POSSIBLE" in res.message and not res.verified and m.mgr.snapshot is None
-    assert len(m.tp.sent) == 22 + 11 and m.auth.outstanding == 0
+    assert len(m.sent) == 22 + 11 and m.auth.outstanding == 0
 
 
 @pytest.mark.parametrize("kind,params", [(FaultKind.DISCONNECT, {}), (FaultKind.PARTIAL_WRITE, {"bytes": 10})])
@@ -640,38 +679,38 @@ def test_confirmed_disconnect_after_an_aa23_is_disconnected(kind, params):
 
 def test_unknown_after_partial_write_needs_a_fresh_authorized_read_before_another_apply():
     m, p, res = _partial(FaultKind.TIMEOUT, 3, applied=True)     # chunk 3 (holds A) applied, never acknowledged
-    sent = len(m.tp.sent)
+    sent = len(m.sent)
     with pytest.raises(HardwareError):                                       # the failed plan can never be executed
         m.execute(p)
     with pytest.raises(AuthorizationError):                                  # a read still needs its own grant
         m.mgr.read_state(None)
     with pytest.raises(AuthorizationError):
         m.mgr.prepare_apply(frame_for(STAGE1_TARGET), None)
-    assert len(m.tp.sent) == sent and m.finder.open_calls == 1               # nothing was sent, nothing reopened
+    assert len(m.sent) == sent and m.finder.open_calls == 2               # nothing was sent, nothing reopened (Review + Apply sessions only)
     snap = m.mgr.read_state(m.rg())                                          # explicit, authorized, fresh read (new session)
-    assert m.finder.open_calls == 2 and len(m.finder.transports[1].sent) == 11
+    assert m.finder.open_calls == 3 and len(m.finder.transports[-1].sent) == 11 and m.finder.budgets[-1] == 11
     assert snap.rgb == m.kb.rgb_bytes != STAGE0.data and m.mgr.state is S.SYNCED
     assert not m.mgr.verified_rgb                                            # a read proves the state, never that the write was verified
     again = m.mgr.prepare_apply(frame_for(STAGE1_TARGET), m.rg())            # only now can a new apply be planned (from the fresh read)
     assert again.base_sha256 == hashlib.sha256(m.kb.rgb_bytes).hexdigest()
-    assert cmds(m.tp.sent).count(CMD_WRITE_RGB) == 3                         # still only the original 3 chunks were ever sent
+    assert cmds(m.sent).count(CMD_WRITE_RGB) == 3                         # still only the original 3 chunks were ever sent
 
 
 def test_disconnected_after_partial_write_needs_detect_and_a_fresh_authorized_read():
     m, p, res = _partial(FaultKind.DISCONNECT, 3)
-    sent = len(m.tp.sent)
+    sent = len(m.sent)
     with pytest.raises(HardwareError, match="detect"):
         m.mgr.read_state(m.rg())
     with pytest.raises(HardwareError):
         m.execute(p)
-    assert len(m.tp.sent) == sent
+    assert len(m.sent) == sent
     m.kb.plug()
-    assert m.mgr.detect() is S.DETECTED and len(m.tp.sent) == sent and m.finder.open_calls == 1      # detect is passive
+    assert m.mgr.detect() is S.DETECTED and len(m.sent) == sent and m.finder.open_calls == 2      # detect is passive
     with pytest.raises(AuthorizationError):
         m.mgr.read_state(None)
     m.mgr.read_state(m.rg())
-    assert m.mgr.state is S.SYNCED and m.finder.open_calls == 2
-    assert cmds(m.tp.sent).count(CMD_WRITE_RGB) == 3 and cmds(m.finder.transports[1].sent).count(CMD_WRITE_RGB) == 0
+    assert m.mgr.state is S.SYNCED and m.finder.open_calls == 3
+    assert cmds(m.sent).count(CMD_WRITE_RGB) == 3 and cmds(m.finder.transports[-1].sent).count(CMD_WRITE_RGB) == 0
 
 
 @pytest.mark.parametrize("kind", [FaultKind.DISCONNECT, FaultKind.BAD_ACK, FaultKind.PARTIAL_WRITE])
@@ -704,7 +743,7 @@ def test_stale_plan_is_rejected_with_no_write():
     m.kb.rgb[300] ^= 0xFF                                                          # something else changed the keyboard
     res = m.execute(p)
     assert res.stale and res.outcome is WriteOutcome.NOT_SENT and not res.verified
-    assert CMD_WRITE_RGB not in cmds(m.tp.sent) and len(m.tp.sent) == 22 and m.kb.chunks_applied == 0
+    assert CMD_WRITE_RGB not in cmds(m.sent) and len(m.sent) == 22 and m.kb.chunks_applied == 0
 
 
 def test_changed_settings_block_makes_the_plan_stale_too():
@@ -712,7 +751,7 @@ def test_changed_settings_block_makes_the_plan_stale_too():
     p = m.prepare()
     m.kb.settings[9] ^= 0x01
     res = m.execute(p)
-    assert res.stale and CMD_WRITE_RGB not in cmds(m.tp.sent) and m.kb.chunks_applied == 0
+    assert res.stale and CMD_WRITE_RGB not in cmds(m.sent) and m.kb.chunks_applied == 0
 
 
 def test_read_authorization_is_enforced_before_any_packet():
@@ -730,7 +769,7 @@ def test_read_authorization_is_enforced_before_any_packet():
     m.mgr.read_state(g)
     with pytest.raises(AuthorizationError):
         m.mgr.read_state(g)                                                        # single use
-    assert len(m.tp.sent) == 11
+    assert len(m.sent) == 11
 
 
 def test_freshness_and_verification_reads_need_their_own_read_grants():
@@ -739,7 +778,7 @@ def test_freshness_and_verification_reads_need_their_own_read_grants():
     for kw in ({"fresh": None}, {"verify": None}, {"fresh": object()}):
         with pytest.raises(AuthorizationError):
             m.execute(p, **kw)
-    assert len(m.tp.sent) == 11 and m.kb.write_attempts == 0                      # only prepare's read reached the device
+    assert len(m.sent) == 11 and m.kb.write_attempts == 0                      # only prepare's read reached the device
 
 
 def test_write_authorization_is_enforced_before_any_packet():
@@ -754,7 +793,7 @@ def test_write_authorization_is_enforced_before_any_packet():
         m.execute(p, wg=m.auth.grant_write(f"SEND {write_digest_of(other)}", other))   # grant bound to another buffer
     with pytest.raises(AuthorizationError):
         m.auth.grant_write("SEND 00000000", p.target_rgb)
-    assert len(m.tp.sent) == 11 and m.kb.write_attempts == 0 and CMD_WRITE_RGB not in cmds(m.tp.sent)
+    assert len(m.sent) == 11 and m.kb.write_attempts == 0 and CMD_WRITE_RGB not in cmds(m.sent)
 
 
 def write_digest_of(buf: bytes) -> str:
@@ -768,7 +807,7 @@ def test_expired_and_reused_write_grants_are_refused():
     m.auth._clock.t += 121
     with pytest.raises(AuthorizationError, match="expired"):
         m.execute(p, wg=g)
-    assert CMD_WRITE_RGB not in cmds(m.tp.sent)
+    assert CMD_WRITE_RGB not in cmds(m.sent)
 
 
 def test_adapter_has_no_authorization_so_the_manager_is_the_only_gate():
@@ -793,8 +832,8 @@ def test_no_write_at_startup_detect_or_reconnect():
     m.mgr.notify_link_lost("test")
     m.kb.plug()
     m.mgr.detect()
-    assert m.kb.write_attempts == 0 and m.kb.chunks_applied == 0 and CMD_WRITE_RGB not in cmds(m.tp.sent)
-    assert len(m.tp.sent) == 11
+    assert m.kb.write_attempts == 0 and m.kb.chunks_applied == 0 and CMD_WRITE_RGB not in cmds(m.sent)
+    assert len(m.sent) == 11
 
 
 def test_policy_still_limits_what_the_adapter_is_asked_to_write():

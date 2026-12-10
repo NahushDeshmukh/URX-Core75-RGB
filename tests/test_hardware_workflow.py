@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from src.engine import Frame
-from src.hardware import (CAP_CHOICES, DEFAULT_CAP, Authorizer, ConnectionState, DeviceManager, DeviceWorkflow, FakeFinder, FakeKeyboard,
+from src.hardware import (CAP_CHOICES, DEFAULT_CAP, URX75_INFO, Authorizer, FaultKind, ConnectionState, DeviceManager, DeviceWorkflow, FakeFinder, FakeKeyboard,
                           HardwareError, PartialWriteError, Permission, RowKind, SimFault, SimTransport, Urx75Device, WriteOutcome, default_rgb)
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -92,13 +92,13 @@ def test_initial_status_is_idle_simulated_and_nothing_happened():
     st = w.status()
     assert st.simulated and "Simulated" in st.device_name and st.state is S.IDLE
     assert st.connection == "Not connected" and st.sync == "Not read" and st.last_read == "not read yet"
-    assert st.verification == "No apply yet" and st.packets_used == 0 and st.cap == 100 and not st.session_open
+    assert st.verification == "No apply yet" and st.cap == 100 and st.session_kind == "" and st.session_packets == 0 and st.session_budget == 0
     assert w.keyboard.ops == [] and w.finder.find_calls == 0 and w.finder.open_calls == 0 and w.auth.issued == 0
 
 
 def test_cap_choices_and_validation():
-    assert CAP_CHOICES == (40, 44, 100) and DEFAULT_CAP == 100
-    for bad in (0, 41, True, "40", None):
+    assert CAP_CHOICES == (100, 40, 30, 22) and DEFAULT_CAP == 100
+    for bad in (0, 41, 44, True, "40", None):
         with pytest.raises(ValueError):
             wf(cap=bad)
     w = wf()
@@ -114,7 +114,7 @@ def test_connect_is_passive():
     r = w.connect()
     st = w.status()
     assert r.ok and st.state is S.DETECTED and st.connection == "Connected (simulated)" and st.sync == "Not read yet"
-    assert w.keyboard.ops == [] and w.finder.open_calls == 0 and w.auth.issued == 0 and not st.session_open
+    assert w.keyboard.ops == [] and w.finder.open_calls == 0 and w.auth.issued == 0 and st.session_kind == ""
 
 
 def test_explicit_disconnect_and_reconnect_use_detect_and_need_a_fresh_read():
@@ -157,8 +157,10 @@ def test_read_shows_the_simulated_colours_and_status():
     w.read_device(w.read_phrase)
     st = w.status()
     raw = default_rgb()
-    assert st.state is S.SYNCED and st.sync.startswith("Synchronized") and st.last_read.startswith("OK at ") and st.session_open
-    assert w.device_colors["Esc"] == tuple(raw[0:3]) and len(w.device_colors) == 16 and st.packets_used == 11
+    assert st.state is S.SYNCED and st.sync.startswith("Synchronized") and st.last_read.startswith("OK at ")
+    assert w.device_colors["Esc"] == tuple(raw[0:3]) and len(w.device_colors) == 16
+    assert (st.session_kind, st.session_budget, st.session_packets, st.session_limit) == ("Read", 11, 11, 11)
+    assert w.finder.transports[0].closed and w.manager._device is None                      # the read's own session is already closed
 
 
 def test_read_before_connect_is_refused_without_a_grant():
@@ -191,7 +193,8 @@ def test_review_rows_and_unmapped_preservation():
     w = reviewed(wf())
     v = w.review_view
     raw = default_rgb()
-    assert v.source == "Composite" and v.captured_at == 1_000_000.0 and len(v.digest) == 8 and v.packets_needed == 33
+    assert v.source == "Composite" and v.captured_at == 1_000_000.0 and len(v.digest) == 8 and v.apply_budget == 33
+    assert v.cap == 100 and v.review_packets == 11 and not v.cap_too_small
     assert [r.key_id for r in v.rows] == [m.key_id for m in sorted(w.profile.mappings, key=lambda m: m.led_index)] and len(v.rows) == 16
     assert {r.key_id for r in v.rows if r.writable} == {"Esc", "A", "S"}                # the existing eligibility rules, nothing wider
     assert v.will_change == 3 and set(v.changed_keys) == {"Esc", "A", "S"}
@@ -293,7 +296,9 @@ def test_verified_apply_cap_100_finishes_the_whole_workflow():
     st = w.status()
     assert v.kind == "verified" and v.verified and v.severity == "ok" and v.outcome is WriteOutcome.VERIFIED and v.state is S.SYNCED
     assert w.keyboard.rgb_bytes[0:3] == bytes(NEW["Esc"]) and w.keyboard.rgb_bytes[135:138] == bytes(NEW["A"])
-    assert st.verification == "Verified (simulated)" and st.packets_used == 44 and st.cap == 100
+    assert st.verification == "Verified (simulated)" and st.cap == 100
+    assert (st.session_kind, st.session_budget, st.session_packets) == ("Apply", 33, 33)
+    assert sum(len(t.sent) for t in w.finder.transports) == 44 and all(t.closed for t in w.finder.transports)
     assert w.device_colors["Esc"] == NEW["Esc"] and not w.has_plan and "review again" in st.plan_note
     assert w.auth.issued == 4                                                             # review READ + 2 READ + 1 WRITE
 
@@ -303,39 +308,9 @@ def test_apply_goes_only_through_the_manager():
     calls = []
     real = w.manager.execute_apply
     w.manager.execute_apply = lambda *a, **k: calls.append("execute") or real(*a, **k)
-    before = len(w.finder.transports[0].sent)
+    before = sum(len(t.sent) for t in w.finder.transports)
     v = applied(w)
-    assert calls == ["execute"] and v.verified and len(w.finder.transports[0].sent) - before == 33
-
-
-def test_cap_44_review_then_apply_verifies_exactly():
-    w = reviewed(wf(44))
-    assert applied(w).kind == "verified" and w.status().packets_used == 44
-
-
-def test_cap_40_review_then_apply_is_acknowledged_but_unverified():
-    w = reviewed(wf(40))
-    assert w.review_view.would_exceed_cap and w.review_view.packets_needed == 33 and w.review_view.packets_used == 11
-    v = applied(w)
-    st = w.status()
-    assert v.kind == "unverified" and v.acknowledged and not v.verified and v.severity == "warn"
-    assert v.outcome is WriteOutcome.ACKNOWLEDGED_UNVERIFIED and st.packets_used == 40 and st.verification.startswith("Not verified")
-    assert w.keyboard.rgb_bytes[0:3] == bytes(NEW["Esc"])                                  # the write itself happened
-
-
-def test_cap_40_read_review_apply_is_a_partial_write_unknown_state():
-    w = connected(wf(40))
-    assert w.read_device(w.read_phrase).ok
-    assert w.review(frame_of(w), w.read_phrase, source="Composite", token=TOKEN).ok
-    v = applied(w)
-    st = w.status()
-    assert v.kind == "unknown" and v.partial_possible and not v.acknowledged and not v.verified and v.severity == "bad"
-    assert "PARTIAL STATE POSSIBLE" in v.detail and "UNKNOWN" in v.headline and v.state is S.UNKNOWN
-    assert st.state is S.UNKNOWN and st.state is not S.DISCONNECTED and st.sync.startswith("UNKNOWN") and st.connection == "Link not confirmed lost"
-    assert not w.has_plan and w.device_colors is None and w.auth.outstanding == 0
-    assert w.finder.transports[0].closed and st.packets_used == 40                         # the failed session was dropped, no retry
-    assert sum(1 for p in w.finder.transports[0].sent if p[1] == 0x23) == 4               # stopped at the cap, nothing resent
-    assert w.review_view is None and w.apply_phrase() is None
+    assert calls == ["execute"] and v.verified and sum(len(t.sent) for t in w.finder.transports) - before == 33
 
 
 def test_ack_without_apply_is_verification_failed():
@@ -435,27 +410,21 @@ def test_reset_simulation_gives_a_fresh_synthetic_keyboard_and_no_state():
     applied(w)
     w.reset_simulation()
     st = w.status()
-    assert st.state is S.IDLE and st.packets_used == 0 and not w.has_plan and w.device_colors is None and st.last_read == "not read yet"
+    assert st.state is S.IDLE and st.session_packets == 0 and st.session_kind == "" and not w.has_plan and w.device_colors is None and st.last_read == "not read yet"
     assert w.keyboard.rgb_bytes == default_rgb() and w.last_apply is None and w.auth.outstanding == 0
 
 
-def test_cap_change_with_an_open_session_applies_to_the_next_session_only():
+def test_cap_change_takes_effect_at_once_for_every_later_session():
+    """No session is ever held open between actions, so a changed transport limit simply applies to the next operation."""
     w = connected(wf(100))
     w.read_device(w.read_phrase)
-    w.set_cap(40)
-    st = w.status()
-    assert st.cap == 100 and st.cap_pending == 40 and w.finder.transports[0].max_packets == 100
-    w.disconnect()
-    w.connect()
-    w.read_device(w.read_phrase)
-    assert w.finder.transports[0].max_packets == 100                                       # the old session kept its own cap
-
-
-def test_cap_change_without_a_session_applies_immediately():
-    w = connected(wf(100))
-    w.set_cap(40)
-    w.read_device(w.read_phrase)
-    assert w.finder.transports[0].max_packets == 40 and w.status().cap == 40 and w.status().cap_pending is None
+    assert w.finder.transports[0].max_packets == 11                                        # Read: min(budget 11, limit 100)
+    w.set_cap(22)
+    assert w.status().cap == 22 and w.cap == 22
+    assert w.review(frame_of(w), w.read_phrase, source="Composite", token=TOKEN).ok
+    assert w.finder.transports[1].max_packets == 11 and w.review_view.cap_too_small and w.review_view.cap == 22
+    v = applied(w)
+    assert w.finder.transports[2].max_packets == 22 and v.kind == "budget_refused"         # Apply asked for 33, the transport granted 22
 
 
 def test_faults_are_one_shot_and_armed_state_is_visible():
@@ -473,7 +442,10 @@ def test_workflow_uses_only_simulated_infrastructure():
     w = connected(wf())
     w.read_device(w.read_phrase)
     assert all(type(t) is SimTransport for t in w.finder.transports)
-    assert isinstance(w.manager._device._inner, Urx75Device)      # the recorder wraps the adapter, nothing else
+    assert w.manager._device is None                              # no session survives the read
+    spare = w.finder.open(URX75_INFO, budget=11)
+    assert isinstance(spare._inner, Urx75Device)                  # the recorder wraps the adapter, nothing else
+    spare.close()
     import ast
     names = set()
     for node in ast.walk(ast.parse((ROOT / "src" / "hardware" / "workflow.py").read_text(encoding="utf-8"))):
@@ -518,10 +490,9 @@ def test_partial_state_comes_from_the_adapters_partial_write_error(fault):
     assert "0 of 7 chunks acknowledged" in v.detail and "PARTIAL STATE POSSIBLE" in v.detail
 
 
-def test_cap_40_partial_write_reports_how_many_chunks_were_acknowledged():
-    w = connected(wf(40))
-    w.read_device(w.read_phrase)
-    w.review(frame_of(w), w.read_phrase, source="Composite", token=TOKEN)
+def test_a_partial_write_reports_how_many_chunks_were_acknowledged():
+    w = reviewed(wf())
+    w.faults.add(FaultKind.TIMEOUT, "AA23", nth=5, applied=True)                              # the 5th AA 23 is never acknowledged
     v = applied(w)
     assert v.partial_possible and v.chunks_acknowledged == 4 and "4 of 7 chunks acknowledged" in v.detail
 
@@ -544,21 +515,21 @@ def test_ordinary_failures_are_not_reported_as_partial_writes():
     v = applied(w)                                                                            # link gone before the write: nothing was sent
     _nothing_partial(v)
     assert v.kind == "not_sent" and "PARTIAL" not in v.detail
-    w = reviewed(wf(40))
-    v = applied(w)                                                                            # cap 40 Review+Apply: acknowledged, unverified
+    w = reviewed(wf(22))
+    v = applied(w)                                                                            # a transport that grants too little: refused, not partial
     _nothing_partial(v)
-    assert v.kind == "unverified"
+    assert v.kind == "budget_refused"
 
 
 def test_a_failure_before_the_first_aa23_is_unknown_but_not_a_partial_write():
     w = connected(wf())
-    w.finder.cap = 22                                                                         # review 11 + freshness read 11: the write's AA 10 is refused
     assert w.review(frame_of(w), w.read_phrase, source="Composite", token=TOKEN).ok
+    w.faults.add(FaultKind.TIMEOUT, "AA22", nth=10)                                           # the Apply's freshness read dies inside its AA 22 run
     v = applied(w)
-    assert v.kind == "unknown" and v.headline == "Write failed: device state UNKNOWN" and v.state is S.UNKNOWN
+    assert v.kind == "not_sent" and v.outcome is WriteOutcome.NOT_SENT and v.state is S.UNKNOWN
     _nothing_partial(v)
     assert "PARTIAL" not in v.detail and w.keyboard.chunks_applied == 0 and w.finder.partial_writes == []
-    assert [p[1] for p in w.finder.transports[0].sent].count(0x23) == 0
+    assert sum(1 for t in w.finder.transports for p in t.sent if p[1] == 0x23) == 0
 
 
 def test_partial_detection_never_reads_the_manager_message():
@@ -590,21 +561,19 @@ def test_partial_evidence_does_not_leak_into_a_later_apply():
 def test_the_recorder_changes_no_behaviour_of_the_adapter():
     w = connected(wf())
     w.read_device(w.read_phrase)
-    dev = w.manager._device
-    assert type(dev).__name__ == "_RecordingDevice" and dev.info == dev._inner.info
+    dev = w.finder.open(URX75_INFO, budget=11)
+    assert type(dev).__name__ == "_RecordingDevice" and dev.info == dev._inner.info and dev.packets_remaining == dev._inner.packets_remaining == 11
+    dev.close()
     assert [p[1] for p in w.finder.transports[0].sent] == [0x10, 0x14, 0x14] + [0x22] * 7 + [0x11]   # same read group as before
 
 
-# ================================================================== the four packet-cap scenarios, exact figures
-def _scenario(cap, with_read):
-    w = connected(wf(cap))
-    if with_read:
-        assert w.read_device(w.read_phrase).ok
-    assert w.review(frame_of(w), w.read_phrase, source="Composite", token=TOKEN).ok
-    v = applied(w)
-    tp = w.finder.transports[-1]
-    refused = "cap" in (w.manager.last_error or "")
-    return w, v, len(tp.sent), sum(1 for p in tp.sent if p[1] == 0x23), refused
+# ================================================================== H4.1: per-operation sessions, exact budgets, pre-flight gate
+def _sizes(w):
+    return [len(t.sent) for t in w.finder.transports]
+
+
+def _n23(w):
+    return sum(1 for t in w.finder.transports for p in t.sent if p[1] == 0x23)
 
 
 def _holds_target(w):
@@ -612,32 +581,201 @@ def _holds_target(w):
     return k[0:3] == bytes(NEW["Esc"]) and k[135:138] == bytes(NEW["A"]) and k[138:141] == bytes(NEW["S"])
 
 
-def test_scenario_1_cap_100_connect_review_apply():
-    w, v, sent, n23, refused = _scenario(100, False)
-    assert (sent, n23, refused) == (44, 7, False)
-    assert v.acknowledged and _holds_target(w) and v.outcome is WriteOutcome.VERIFIED and v.verified
+def _no_session_left_open(w):
+    assert all(t.closed for t in w.finder.transports) and w.manager._device is None
+
+
+def test_the_budgets_are_exactly_11_11_and_33_taken_from_the_validated_groups():
+    from src.hardware import APPLY_PACKETS, READ_PACKETS
+    from src.controller import read_state_step, write_rgb_step
+    from src.rgb_buffer import RgbBuffer
+    assert READ_PACKETS == 11 == len(read_state_step().packets) == URX75_INFO.packets_per_read
+    assert URX75_INFO.packets_per_write == 11 == len(write_rgb_step(RgbBuffer(bytes(384))).packets)
+    assert APPLY_PACKETS == 33 == URX75_INFO.apply_budget and URX75_INFO.read_budget == 11 and URX75_INFO.write_and_verify_packets == 22
+
+
+def test_scenario_1_read_read_review_apply():
+    w = connected(wf())
+    assert w.read_device(w.read_phrase).ok and w.read_device(w.read_phrase).ok
+    assert w.review(frame_of(w), w.read_phrase, source="Composite", token=TOKEN).ok
+    v = applied(w)
+    assert _sizes(w) == [11, 11, 11, 33] and w.finder.budgets == [11, 11, 11, 33]               # no budget depends on earlier actions
+    assert v.kind == "verified" and v.verified and w.manager.state is S.SYNCED and _holds_target(w)
+    assert _n23(w) == 7 and not v.partial_possible
+    _no_session_left_open(w)
+
+
+def test_scenario_2_repeated_reviews_then_apply():
+    w = connected(wf())
+    for _ in range(4):
+        assert w.review(frame_of(w), w.read_phrase, source="Composite", token=TOKEN).ok
+    v = applied(w)
+    assert _sizes(w) == [11, 11, 11, 11, 33] and v.kind == "verified" and _holds_target(w)
+    _no_session_left_open(w)
+
+
+def test_scenario_3_cancelled_review_then_review_then_apply():
+    w = connected(wf())
+    cancelled = w.review(frame_of(w), None, source="Composite", token=TOKEN)                   # the user cancelled the confirmation dialog
+    assert not cancelled.ok and w.finder.open_calls == 0 and w.keyboard.ops == [] and w.auth.issued == 0
+    assert w.review(frame_of(w), w.read_phrase, source="Composite", token=TOKEN).ok
+    v = applied(w)
+    assert _sizes(w) == [11, 33] and v.kind == "verified" and _holds_target(w)
+    _no_session_left_open(w)
+
+
+@pytest.mark.parametrize("cap", [100, 40])
+def test_scenario_4_apply_with_sufficient_budget_even_under_todays_real_cap(cap):
+    w = reviewed(wf(cap))
+    assert not w.review_view.cap_too_small
+    v = applied(w)
+    assert _sizes(w) == [11, 33] and max(_sizes(w)) <= 40 and v.kind == "verified" and v.outcome is WriteOutcome.VERIFIED
     assert w.manager.state is S.SYNCED and w.manager.verified_rgb is not None and not v.partial_possible and v.severity == "ok"
+    assert w.status().verification == "Verified (simulated)"
+    _no_session_left_open(w)
 
 
-def test_scenario_2_cap_40_connect_review_apply():
-    w, v, sent, n23, refused = _scenario(40, False)
-    assert (sent, n23, refused) == (40, 7, True)                                              # 40 sent, the 41st packet was refused by the cap
-    assert v.acknowledged and _holds_target(w)                                                # the write completed ...
-    assert v.outcome is WriteOutcome.ACKNOWLEDGED_UNVERIFIED and not v.verified               # ... verification did not
-    assert w.manager.state is S.UNKNOWN and w.manager.verified_rgb is None and not v.partial_possible and v.severity == "warn"
+@pytest.mark.parametrize("cap", [30, 22])
+def test_scenario_5_insufficient_budget_is_refused_before_any_aa23_and_is_not_unknown(cap):
+    w = reviewed(wf(cap))
+    assert w.review_view.cap_too_small
+    before_ops = list(w.keyboard.ops)
+    v = applied(w)
+    assert v.kind == "budget_refused" and v.outcome is WriteOutcome.NOT_SENT and v.severity == "warn"
+    assert not v.acknowledged and not v.verified and not v.partial_possible and v.chunks_acknowledged is None
+    assert v.state is S.SYNCED and w.manager.state is S.SYNCED and w.manager.state is not S.UNKNOWN
+    assert _n23(w) == 0 and w.keyboard.chunks_applied == 0 and w.keyboard.write_attempts == 0 and w.keyboard.rgb_bytes == default_rgb()
+    assert _sizes(w) == [11, 11]                                                                 # review + ONLY the freshness read; no AA 10 of the write
+    assert w.keyboard.ops[len(before_ops):] == ["AA 10", "AA 14", "AA 14"] + ["AA 22"] * 7 + ["AA 11"]
+    assert w.finder.open_calls == 2 and w.auth.outstanding == 0                                  # no retry, no recovery, nothing left to reuse
+    assert "no AA 23 was sent" in v.detail and w.manager.snapshot is not None                    # the freshness read is the current, known state
+    assert w.manager.verified_rgb is None and not w.has_plan
+    _no_session_left_open(w)
 
 
-def test_scenario_3_cap_40_connect_read_review_apply():
-    w, v, sent, n23, refused = _scenario(40, True)
-    assert (sent, n23, refused) == (40, 4, True)                                              # stopped inside the write: only 4 AA 23 went out
-    assert not v.acknowledged and v.outcome is WriteOutcome.ABORTED and not v.verified
-    assert w.manager.state is S.UNKNOWN and w.manager.verified_rgb is None and v.partial_possible and v.chunks_acknowledged == 4
-    assert v.severity == "bad" and "PARTIAL STATE POSSIBLE" in v.detail
-    assert _holds_target(w)      # a coincidence of this scene (every changed byte is in the first 4 chunks): the manager still cannot know it
+def test_scenario_5b_the_refusal_is_structured_not_message_text():
+    w = reviewed(wf(22))
+    real = w.manager.execute_apply
+    w.manager.execute_apply = lambda *a, **k: dataclasses.replace(real(*a, **k), message="unrelated text")
+    assert applied(w).kind == "budget_refused"                                                   # decided by ApplyResult.budget_refused only
+    w = reviewed(wf())
+    real = w.manager.execute_apply
+    w.manager.execute_apply = lambda *a, **k: dataclasses.replace(real(*a, **k), message="the session has 1 packets left")
+    assert applied(w).kind == "verified"                                                         # the words alone never mean a refusal
 
 
-def test_scenario_4_cap_44_connect_review_apply():
-    w, v, sent, n23, refused = _scenario(44, False)
-    assert (sent, n23, refused) == (44, 7, False)                                             # exactly fits: nothing refused
-    assert v.acknowledged and _holds_target(w) and v.outcome is WriteOutcome.VERIFIED and v.verified
-    assert w.manager.state is S.SYNCED and w.manager.verified_rgb is not None and not v.partial_possible
+def test_scenario_6_failure_during_the_freshness_read():
+    w = connected(wf())
+    assert w.review(frame_of(w), w.read_phrase, source="Composite", token=TOKEN).ok
+    w.faults.add(FaultKind.TIMEOUT, "AA22", nth=10)
+    v = applied(w)
+    assert v.kind == "not_sent" and v.outcome is WriteOutcome.NOT_SENT and v.state is S.UNKNOWN and not v.partial_possible
+    assert _n23(w) == 0 and w.keyboard.chunks_applied == 0 and w.manager.snapshot is None and w.auth.outstanding == 0
+    assert _sizes(w) == [11, 6]                                                                  # review complete; the apply session stopped inside its read
+    _no_session_left_open(w)
+
+
+@pytest.mark.parametrize("fault,partial,state", [(SimFault.WRITE_TIMEOUT, True, S.UNKNOWN), (SimFault.WRITE_BAD_ACK, True, S.UNKNOWN),
+                                                 (SimFault.WRITE_DISCONNECT, True, S.DISCONNECTED)])
+def test_scenario_7_failure_during_the_rgb_write(fault, partial, state):
+    w = reviewed(wf())
+    w.arm_fault(fault)
+    v = applied(w)
+    assert v.partial_possible is partial and v.state is state and v.outcome is WriteOutcome.ABORTED and not v.verified
+    assert w.manager.snapshot is None and w.manager.verified_rgb is None and w.auth.outstanding == 0
+    assert len(w.finder.transports) == 2                                                         # no retry: no third session, nothing resent
+    _no_session_left_open(w)
+
+
+def test_scenario_8_failure_during_verification():
+    w = connected(wf())
+    assert w.review(frame_of(w), w.read_phrase, source="Composite", token=TOKEN).ok
+    w.faults.add(FaultKind.TIMEOUT, "AA22", nth=17)                                              # the verifying read's 3rd AA 22 (7 + 7 + 3)
+    v = applied(w)
+    assert v.kind == "unverified" and v.outcome is WriteOutcome.ACKNOWLEDGED_UNVERIFIED and v.acknowledged and not v.verified
+    assert v.state is S.UNKNOWN and _holds_target(w) and _n23(w) == 7                            # written, but NOT proven
+    assert w.manager.verified_rgb is None and w.status().verification.startswith("Not verified")
+    _no_session_left_open(w)
+    w = reviewed(wf())
+    w.arm_fault(SimFault.READBACK_MISMATCH)
+    v = applied(w)
+    assert v.kind == "verification_failed" and not v.verified
+    _no_session_left_open(w)
+
+
+def test_scenario_9_disconnect_between_review_and_apply():
+    w = reviewed(wf())
+    w.unplug()
+    v = applied(w)
+    assert v.kind == "not_sent" and v.outcome is WriteOutcome.NOT_SENT and v.state is S.DISCONNECTED and not v.partial_possible
+    assert _sizes(w) == [11] and _n23(w) == 0 and w.manager.snapshot is None and w.manager.verified_rgb is None
+    assert w.finder.open_calls == 2 and len(w.finder.transports) == 1                            # the apply's session could not even be opened
+    w.replug()
+    assert w.manager.state is S.DISCONNECTED and not w.read_device(w.read_phrase).ok             # replugging reconnects nothing by itself
+    assert w.finder.open_calls == 2 and w.connect().ok and w.read_device(w.read_phrase).ok       # explicit detect, then a fresh authorized read
+    _no_session_left_open(w)
+
+
+def test_scenario_9b_disconnect_inside_the_apply_session_before_the_write():
+    w = reviewed(wf())
+    w.faults.add(FaultKind.DISCONNECT, "AA10", nth=2)                                            # the apply session's very first packet
+    v = applied(w)
+    assert v.kind == "not_sent" and v.state is S.DISCONNECTED and _n23(w) == 0 and w.keyboard.chunks_applied == 0
+    _no_session_left_open(w)
+
+
+def test_scenario_10_a_failed_session_is_never_reused():
+    w = reviewed(wf())
+    w.arm_fault(SimFault.WRITE_TIMEOUT)
+    assert applied(w).partial_possible
+    failed = w.finder.transports[-1]
+    w.arm_fault(None)
+    n = len(failed.sent)
+    assert w.review(frame_of(w, {"Esc": (9, 9, 9), "A": (4, 5, 6), "S": (7, 8, 9)}), w.read_phrase, source="Composite", token=TOKEN).ok
+    assert w.finder.transports[-1] is not failed and len(failed.sent) == n and failed.closed      # a brand-new session; the failed one saw nothing more
+    assert applied(w).kind == "verified"
+    assert sum(1 for t in w.finder.transports if t is failed) == 1
+    _no_session_left_open(w)
+
+
+@pytest.mark.parametrize("fault", [None, SimFault.READ_TIMEOUT, SimFault.WRITE_TIMEOUT, SimFault.WRITE_BAD_ACK, SimFault.WRITE_DISCONNECT,
+                                   SimFault.ACK_WITHOUT_APPLY, SimFault.READBACK_MISMATCH])
+@pytest.mark.parametrize("cap", [100, 22])
+def test_scenario_11_every_session_is_closed_on_every_exit_path(fault, cap):
+    w = connected(wf(cap))
+    w.arm_fault(fault if fault is SimFault.READ_TIMEOUT else None)
+    w.review(frame_of(w), w.read_phrase, source="Composite", token=TOKEN)
+    _no_session_left_open(w)
+    if w.has_plan:
+        w.arm_fault(fault)
+        applied(w)
+        _no_session_left_open(w)
+    w.disconnect()
+    _no_session_left_open(w)
+
+
+def test_scenario_12_a_new_session_never_reuses_a_stale_snapshot_or_plan():
+    w = reviewed(wf())
+    old_snapshot = w.manager.snapshot
+    base = bytearray(w.keyboard.rgb_bytes)
+    base[200] ^= 0xFF                                                                            # somebody else changed an unrelated LED after Review
+    w.keyboard.rgb[:] = base
+    v = applied(w)                                                                               # the freshness read in the NEW session sees it
+    assert v.kind == "stale" and v.outcome is WriteOutcome.NOT_SENT and v.state is S.SYNCED and _n23(w) == 0
+    assert w.manager.snapshot is not old_snapshot and w.manager.snapshot.rgb == bytes(base)       # the snapshot is the apply session's fresh read
+    assert not w.has_plan and w.apply_phrase() is None
+    assert applied(w).kind == "refused"                                                          # the consumed plan cannot be replayed
+    assert w.finder.open_calls == 2                                                              # ... and replaying it opened no session at all
+    _no_session_left_open(w)
+
+
+def test_the_real_transport_cap_is_untouched_and_no_session_exceeds_it():
+    from src.hid_device import MAX_PACKETS_PER_SESSION, Mi01Transport
+    from src.hardware import SIM_DEFAULT_MAX_PACKETS
+    assert MAX_PACKETS_PER_SESSION == SIM_DEFAULT_MAX_PACKETS == 40
+    w = connected(wf())
+    w.read_device(w.read_phrase)
+    w.review(frame_of(w), w.read_phrase, source="Composite", token=TOKEN)
+    applied(w)
+    assert max(_sizes(w)) == 33 < MAX_PACKETS_PER_SESSION
+    assert Mi01Transport.__init__.__defaults__[1] == 40                                          # the real default cap is exactly as before

@@ -14,21 +14,29 @@ acknowledgement, packet cap, anything else) raises `PartialWriteError`. The devi
 acknowledgement arrived. `chunks_applied` counts chunks ACKNOWLEDGED, a lower bound on what the device applied. There is no retry, no
 resend and no recovery, and the device object refuses every further operation afterwards.
 
+H4.1: the adapter declares its packet costs (`URX75_INFO.packets_per_read/write`, taken from the validated groups), reports the packets its
+session can still send (`packets_remaining`) and refuses to START a write whose 11 packets do not fit (`InsufficientPacketBudget`, nothing
+sent, device still usable). The manager sizes one session per operation and runs its own pre-flight gate; this check is defence in depth.
+
 Vocabulary: a returned WriteReceipt means ACKNOWLEDGED only. VERIFIED exists solely as the manager's byte-for-byte read-back result.
 """
 from __future__ import annotations
 
 from ..controller import read_state_step, write_rgb_step
-from ..protocol import (ALLOWED_DEFAULT, RGB_LAYOUT, ProtocolError, rgb_payload, settings_payload, validate_packet, validate_response,
+from ..protocol import (ALLOWED_DEFAULT, RGB_LAYOUT, RGB_LEN, ProtocolError, rgb_payload, settings_payload, validate_packet, validate_response,
                         validate_step)
 from ..rgb_buffer import RgbBuffer
 from .fake import URX_PID, URX_VID, SimTransport
-from .interfaces import (BadAcknowledgement, DeviceInfo, DeviceSnapshot, HardwareError, KeyboardDevice, PartialWriteError,
-                         TransportDisconnected, WriteReceipt)
+from .interfaces import (BadAcknowledgement, DeviceInfo, DeviceSnapshot, HardwareError, InsufficientPacketBudget, KeyboardDevice,
+                         PartialWriteError, TransportDisconnected, WriteReceipt)
 
 ALLOWED_TRANSPORT_TYPES: tuple = (SimTransport,)       # exact types (subclasses are refused); no physical transport is listed
 PHYSICAL_TRANSPORT_APPROVED = False                    # reserved for a future, separately reviewed milestone; must stay False in H2
-URX75_INFO = DeviceInfo("urx_core75_se", URX_VID, URX_PID, "URX Core75 SE protocol adapter (simulated transport only in H2)")
+# Packet costs come from the VALIDATED protocol groups themselves (never typed in by hand): one read = AA 10, AA 14 x2, AA 22 x7, AA 11;
+# one write = AA 10, AA 14 x2, AA 23 x7, AA 11. The manager sizes its per-operation sessions from these two numbers.
+URX75_INFO = DeviceInfo("urx_core75_se", URX_VID, URX_PID, "URX Core75 SE protocol adapter (simulated transport only in H2)",
+                        packets_per_read=len(read_state_step().packets),
+                        packets_per_write=len(write_rgb_step(RgbBuffer(bytes(RGB_LEN))).packets))
 
 
 class TransportNotApproved(HardwareError):
@@ -49,6 +57,11 @@ class Urx75Device(KeyboardDevice):
     @property
     def info(self) -> DeviceInfo:
         return self._info
+
+    @property
+    def packets_remaining(self) -> int:
+        """Packets this operation session can still send (the whitelisted transport counts every accepted packet)."""
+        return self._t.packets_remaining
 
     # -- internals --------------------------------------------------------------------------------------------------------
     def _check_usable(self) -> None:
@@ -85,6 +98,9 @@ class Urx75Device(KeyboardDevice):
         step = write_rgb_step(RgbBuffer(rgb))                # ProtocolError for a wrong length/type, before anything is sent
         validate_step(step.kind, step.packets)
         pk = step.packets
+        if self._t.packets_remaining < len(pk):              # defence in depth (the manager's gate is the primary one): never START a write
+            raise InsufficientPacketBudget(f"the session has {self._t.packets_remaining} packets left but the write group needs {len(pk)}: "
+                                           "nothing was sent")
         head = [self._exchange(p) for p in pk[:3]]           # AA10, AA14 x2: no RGB data yet, so a failure here applied nothing
         if settings_payload(head[1:3]) != self._settings:
             raise HardwareError("settings block changed since the last read: stopping before any AA 23 is sent")

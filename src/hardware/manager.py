@@ -18,7 +18,12 @@ Rules enforced here (each has an automated test):
     still in the planned state? WRITE grant: one write; READ grant: verifying read-back). A changed keyboard rejects the plan with NO
     write (stale plan). EVERY AA 22 read, including these two, needs its own READ grant at this boundary. No retries;
   * only ELIGIBLE keys are written (WritePolicy x DeviceProfile); every other byte is copied from the fresh read;
-  * "acknowledged" and "verified" are different facts (WriteOutcome). Only a byte-for-byte equal read-back is VERIFIED.
+  * "acknowledged" and "verified" are different facts (WriteOutcome). Only a byte-for-byte equal read-back is VERIFIED;
+  * H4.1, OPERATION SESSIONS: every authorized operation opens its OWN device session through `DeviceFinder.open(info, budget=...)` and
+    closes it when the operation ends, on every exit path. Read and Review get exactly one read's packets, Apply gets freshness read +
+    write + verifying read in ONE session. No session, snapshot or packet count survives from one operation to the next, so no budget
+    depends on what the user did before. Before the write's first packet the manager checks that the session can still carry the write AND
+    its verifying read (`KeyboardDevice.packets_remaining`); if not it refuses with NOT_SENT and sends nothing (no AA 23, no retry).
 """
 from __future__ import annotations
 
@@ -31,8 +36,8 @@ from ..engine import Frame
 from ..protocol import ProtocolError
 from .auth import Authorizer, Permission, write_digest
 from .eligibility import FIRST_APPLY_POLICY, WritePolicy
-from .interfaces import (DeviceFinder, DeviceInfo, DeviceSnapshot, HardwareError, KeyboardDevice, PartialWriteError,
-                         TransportDisconnected, WriteOutcome, WriteReceipt)
+from .interfaces import (DeviceFinder, DeviceInfo, DeviceSnapshot, HardwareError, InsufficientPacketBudget, KeyboardDevice,
+                         PartialWriteError, TransportDisconnected, WriteOutcome, WriteReceipt)
 from .translator import FrameTranslator
 from .verify import check_only_allowed_changed, diff_offsets, settings_unchanged, verify_readback
 
@@ -90,6 +95,7 @@ class ApplyResult:
     message: str = ""
     receipt: WriteReceipt | None = None
     stale: bool = False            # True when the plan was rejected because the keyboard no longer held the planned base state
+    budget_refused: bool = False   # True when the write was refused BEFORE its first packet: the session could not carry write + verification
 
     @property
     def verified(self) -> bool:
@@ -107,7 +113,7 @@ class DeviceManager:
         self._backup_sink = backup_sink
         self._state = S.IDLE
         self._info: DeviceInfo | None = None
-        self._device: KeyboardDevice | None = None
+        self._device: KeyboardDevice | None = None    # the CURRENT operation's session only; None between operations
         self._snapshot: DeviceSnapshot | None = None
         self._verified: bytes | None = None
         self._plan: ApplyPlan | None = None
@@ -141,7 +147,16 @@ class DeviceManager:
         self.transitions.append((self._state, new, reason))
         self._state = new
 
+    def _open_session(self, budget: int | None) -> KeyboardDevice:
+        """Open the one session of the operation that is starting (never reuse an earlier one)."""
+        if self._device is not None:
+            raise HardwareError("internal error: an operation session is already open")
+        dev = self._finder.open(self._info, budget=budget)
+        self._device = dev
+        return dev
+
     def _drop_device(self) -> None:
+        """End the operation session (idempotent; closing a dead device never raises)."""
         dev, self._device = self._device, None
         if dev is not None:
             try:
@@ -193,15 +208,16 @@ class DeviceManager:
         self._require_detected()
         self._auth.consume(read_grant, Permission.READ)            # raises before any device contact
         try:
-            if self._device is None:
-                self._device = self._finder.open(self._info)
-            snap = self._device.read_state()
+            dev = self._open_session(self._info.read_budget)       # this read's own session: exactly one read's packets
+            snap = dev.read_state()
         except TransportDisconnected as e:
             self._link_lost(f"disconnected during read: {e}")
             raise
         except (HardwareError, ProtocolError) as e:
             self._unknown(f"read failed: {e}")
             raise
+        finally:
+            self._drop_device()                                   # the session ends with the operation, whatever happened
         self._epoch += 1
         self._plan = None
         self._snapshot = snap
@@ -248,7 +264,29 @@ class DeviceManager:
         self._auth.consume(write_grant, Permission.WRITE, target_rgb=plan.target_rgb)   # all raise before any device contact
         self._plan = None
         self._epoch += 1
-        dev = self._device
+        try:
+            dev = self._open_session(self._info.apply_budget)     # the apply's own session: freshness read + write + verifying read
+        except TransportDisconnected as e:
+            self._link_lost(f"link lost before the write: {e}")
+            return ApplyResult(WriteOutcome.NOT_SENT, self._state, False, (), f"nothing was written (link lost): {e}")
+        except (HardwareError, ProtocolError) as e:
+            self._unknown(f"apply session could not be opened: {e}")
+            return ApplyResult(WriteOutcome.NOT_SENT, self._state, False, (), f"nothing was written (session could not be opened): {e}")
+        try:
+            return self._apply_in_session(dev, plan)
+        finally:
+            self._drop_device()                                   # closed on EVERY exit path; never reused
+
+    def _refuse_write(self, fresh: DeviceSnapshot, why: str) -> ApplyResult:
+        """The write was refused BEFORE its first packet because the session cannot carry write + verification. Nothing was written and
+        the freshness read just proved the keyboard still holds the planned base, so this is SYNCED (not UNKNOWN). No retry."""
+        self._auth.revoke_all()
+        self._snapshot = fresh
+        self.last_error = why
+        self._set(S.SYNCED, "write refused: insufficient packet budget")
+        return ApplyResult(WriteOutcome.NOT_SENT, self._state, False, (), f"nothing was written, no AA 23 was sent: {why}", None, False, True)
+
+    def _apply_in_session(self, dev: KeyboardDevice, plan: ApplyPlan) -> ApplyResult:
         try:
             fresh = dev.read_state()                              # freshness read (READ grant #1): nothing has been written yet
         except TransportDisconnected as e:
@@ -265,8 +303,18 @@ class DeviceManager:
             self._set(S.SYNCED, "plan rejected: stale")
             return ApplyResult(WriteOutcome.NOT_SENT, self._state, False, diff_offsets(plan.base.rgb, fresh.rgb),
                                "nothing was written: the keyboard changed since the plan was prepared; prepare a new plan", None, True)
+        need = self._info.write_and_verify_packets                # PRE-FLIGHT GATE: write + verifying read must both fit, BEFORE any AA 23
+        if need is not None:
+            left = dev.packets_remaining
+            if left is None:
+                return self._refuse_write(fresh, "the device session does not report its remaining packet budget, so write + verification "
+                                                 "cannot be guaranteed")
+            if left < need:
+                return self._refuse_write(fresh, f"the session has {left} packets left but the write and its verifying read need {need}")
         try:
             receipt = dev.write_rgb(plan.target_rgb)
+        except InsufficientPacketBudget as e:                     # the adapter's own check, nothing was sent
+            return self._refuse_write(fresh, str(e))
         except (TransportDisconnected, PartialWriteError) as e:
             # PARTIAL STATE POSSIBLE either way. DISCONNECTED only when the transport CONFIRMED the device is gone; a timeout, bad
             # acknowledgement or any other failure leaves the link status unknown, so the state is UNKNOWN (grants revoked by both paths).

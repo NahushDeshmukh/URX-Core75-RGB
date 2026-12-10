@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFrame, QHBoxLayout
                                QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from src.app import EditorSession, PreviewController
-from src.hardware import (CAP_CHOICES, ConnectionState, DEVICE_NAME, DeviceWorkflow, MappingStatus, RowKind, SimFault)
+from src.hardware import (APPLY_PACKETS, CAP_CHOICES, ConnectionState, DEVICE_NAME, READ_PACKETS, DeviceWorkflow, MappingStatus, RowKind, SimFault)
 
 from . import theme
 from .dialogs import Dialogs
@@ -207,16 +207,18 @@ class DevicePanel(QWidget):
         lay = QVBoxLayout(box)
         lay.setContentsMargins(10, 8, 10, 8)
         lay.addWidget(_heading("SIMULATION CONTROLS (not a real device feature)"))
-        note = QLabel("Test aids for the simulator only. The real transport currently allows 40 packets per session and a complete "
-                      "apply needs 44 (Read + Review + Apply needs 55). That is unresolved; do not read a simulated success as proof "
-                      "the real keyboard path works.")
+        note = QLabel(f"Test aids for the simulator only. Every action opens its OWN session with an exact packet budget: Read Device "
+                      f"{READ_PACKETS}, Review {READ_PACKETS}, Apply {APPLY_PACKETS} (freshness read + write + verifying read, in one "
+                      f"session). Nothing is carried over from earlier actions. A simulated success is NOT proof that the real keyboard "
+                      f"path works: the real transport has not been enabled or tested.")
         note.setObjectName("muted")
         note.setWordWrap(True)
         lay.addWidget(note)
-        lay.addWidget(QLabel("Simulated session packet cap"))
+        lay.addWidget(QLabel("Simulated transport limit (most packets any one session may carry)"))
         self.cap_box = QComboBox()
         for c in CAP_CHOICES:
-            self.cap_box.addItem(f"{c} packets" + ("  (today's real transport)" if c == 40 else "  (ideal session)" if c == 100 else ""), c)
+            self.cap_box.addItem(f"{c} packets" + ("  (no extra limit)" if c == 100 else "  (today's real default cap: enough, 33 needed)" if c == 40
+                                                   else f"  (too small for an apply: {APPLY_PACKETS} needed)"), c)
         self.cap_box.setCurrentIndex(self.cap_box.findData(self.workflow.cap))
         lay.addWidget(self.cap_box)
         lay.addWidget(QLabel("Inject a fault (one shot)"))
@@ -277,8 +279,8 @@ class DevicePanel(QWidget):
         phrase = self.workflow.read_phrase
         if not self.dialogs.confirm_device_action(
                 "Read simulated device",
-                "This performs a SIMULATED device read (11 packets: AA 10, AA 14 x2, AA 22 x7, AA 11) on the simulated keyboard. "
-                "No physical keyboard is involved.", phrase):
+                "This performs a SIMULATED device read (11 packets: AA 10, AA 14 x2, AA 22 x7, AA 11) on the simulated keyboard, in its own "
+                "11-packet session that is closed afterwards. No physical keyboard is involved.", phrase):
             self._say("Read cancelled: nothing was read.")
             return
         self._banner = None
@@ -288,8 +290,8 @@ class DevicePanel(QWidget):
         phrase = self.workflow.read_phrase
         if not self.dialogs.confirm_device_action(
                 "Review changes",
-                "Review performs a fresh authorized read of the SIMULATED device (11 packets) and prepares an apply plan from a snapshot of "
-                "the current scene. Nothing is written.", phrase):
+                "Review performs a fresh authorized read of the SIMULATED device (11 packets, its own session, closed afterwards) and "
+                "prepares an apply plan from a snapshot of the current scene. Nothing is written.", phrase):
             self._say("Review cancelled: nothing was read and no plan was made.")
             return
         frame, source, token = self._capture()
@@ -307,11 +309,13 @@ class DevicePanel(QWidget):
         for r in view.rows:
             if r.kind is RowKind.WILL_CHANGE:
                 lines.append(f"    {r.key_id}: {hex_text(r.current)} -> {hex_text(r.target)}")
-        lines += ["", f"Packet operations ({view.packets_needed}): freshness read (11), write (11: AA 10, AA 14 x2, AA 23 x7, AA 11), "
-                      f"verifying read (11). Packets used so far: {view.packets_used} / {view.cap}.",
+        lines += ["", f"Apply opens its own session with a budget of {view.apply_budget} packets: freshness read (11), write (11: AA 10, "
+                      f"AA 14 x2, AA 23 x7, AA 11), verifying read (11). Before the write's first packet the session is checked: if it "
+                      f"cannot carry the write AND its verification, nothing is written.",
                   "Apply needs TWO READ grants and ONE WRITE grant; they are requested only after you type the phrase below."]
-        if view.would_exceed_cap:
-            lines.append(f"WARNING: this simulated session's cap ({view.cap}) cannot complete the operation; expect an unverified or partial result.")
+        if view.cap_too_small:
+            lines.append(f"WARNING: the simulated transport limit ({view.cap}) is below the {view.apply_budget} packets an apply needs: "
+                         f"expect the apply to be REFUSED before any AA 23 is sent.")
         typed = self.dialogs.ask_typed_phrase("Apply to simulated device", "\n".join(lines), expected)
         if typed is None:
             self._say("Apply cancelled: nothing was sent.")
@@ -323,7 +327,7 @@ class DevicePanel(QWidget):
 
     def _set_cap(self) -> None:
         self.workflow.set_cap(self.cap_box.currentData())
-        self._say("Packet cap changed (simulation only)." + (" It applies to the next simulated session." if self.workflow.status().cap_pending else ""))
+        self._say("Simulated transport limit changed. It applies to every session opened from now on (simulation only).")
 
     def _arm(self) -> None:
         self.workflow.arm_fault(self.fault_box.currentData())
@@ -350,12 +354,14 @@ class DevicePanel(QWidget):
         self.review_btn.setEnabled(live)
         view = wf.review_view
         self.apply_btn.setEnabled(view is not None and view.changes_anything)
-        self.packets.setMaximum(st.cap)
-        self.packets.setValue(min(st.packets_used, st.cap))
-        pending = f" Next session: {st.cap_pending}." if st.cap_pending else ""
-        self.packets_label.setText(f"Packets used {st.packets_used} / {st.cap} (simulated session cap)." + pending
-                                   + ("" if st.session_open else " No open session."))
-        self.cap_box.setCurrentIndex(self.cap_box.findData(st.cap_pending or st.cap))
+        self.packets.setMaximum(max(1, st.session_budget))
+        self.packets.setValue(min(st.session_packets, max(1, st.session_budget)))
+        self.packets_label.setText(
+            (f"Last session: {st.session_kind}, {st.session_packets} of {st.session_budget} budgeted packets sent (transport granted "
+             f"{st.session_limit}). It is closed; the next action opens a new one." if st.session_kind
+             else f"No session yet. Budgets: Read {READ_PACKETS}, Review {READ_PACKETS}, Apply {APPLY_PACKETS}; each action opens its own.")
+            + f" Simulated transport limit: {st.cap}.")
+        self.cap_box.setCurrentIndex(self.cap_box.findData(st.cap))
         self.fault_box.setCurrentIndex(self.fault_box.findData(st.armed_fault))
         self._fill_differences(view)
         self._fill_apply(view, st)
@@ -368,9 +374,9 @@ class DevicePanel(QWidget):
             text = (f"{view.source} snapshot captured at {time.strftime('%H:%M:%S', time.localtime(view.captured_at))}. "
                     + (f"{n} key{'s' if n != 1 else ''} would change ({', '.join(view.changed_keys)}). Digest {view.digest}."
                        if n else "Nothing to apply: the writable keys already match."))
-            if view.would_exceed_cap and n:
-                text += (f" Simulated cap {view.cap}: this operation needs {view.packets_needed} more packets and {view.packets_used} are "
-                         f"already used, so it cannot complete.")
+            if view.cap_too_small and n:
+                text += (f" Simulated transport limit {view.cap} is below the {view.apply_budget} packets an apply needs: it would be "
+                         f"refused before any AA 23.")
             self.summary.setText(text)
         self.plan_note.setText(st.plan_note)
         b = self._banner

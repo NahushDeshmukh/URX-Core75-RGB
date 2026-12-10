@@ -280,15 +280,28 @@ def test_construction_and_passive_detection_perform_no_reads():
 
 
 def test_manager_source_has_one_read_authorization_per_device_read():
-    """Static guard: in manager.py every function that calls `<device>.read_state()` consumes at least as many READ grants."""
+    """Static guard: in manager.py every function that calls `<device>.read_state()` consumes at least as many READ grants.
+    H4.1: the body of the apply lives in the private helper `_apply_in_session`; its device reads are counted for `execute_apply` (the
+    only function allowed to call it, checked below), which is where the READ grants are consumed, before any device contact."""
     tree = ast.parse((ROOT / "src" / "hardware" / "manager.py").read_text(encoding="utf-8"))
+    fns = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+
+    def device_reads(fn):
+        return [n for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "read_state" and not (isinstance(n.func.value, ast.Name) and n.func.value.id == "self")]
+
+    callers = [f.name for f in fns.values() for n in ast.walk(f)
+               if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "_apply_in_session"]
+    assert callers == ["execute_apply"]                               # the helper that reads twice is reachable from the grant-checked entry only
     checked = 0
-    for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
-        dev_reads = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                     and n.func.attr == "read_state" and not (isinstance(n.func.value, ast.Name) and n.func.value.id == "self")]
+    for name, fn in fns.items():
+        if name == "_apply_in_session":
+            continue
+        reads = device_reads(fn) + (device_reads(fns["_apply_in_session"]) if name == "execute_apply" else [])
         consumes = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "consume"
                     and any(isinstance(a, ast.Attribute) and a.attr == "READ" for a in n.args)]
-        if dev_reads:
+        if reads:
             checked += 1
-            assert len(consumes) >= len(dev_reads), fn.name
-    assert checked == 2                                               # read_state and execute_apply: the only functions that read the device
+            assert len(consumes) >= len(reads), name
+    assert checked == 2                                               # read_state and execute_apply: the only entries that read the device
+    assert len(device_reads(fns["_apply_in_session"])) == 2          # freshness read + verifying read: exactly the two READ grants

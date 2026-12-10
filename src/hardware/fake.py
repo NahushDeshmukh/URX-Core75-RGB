@@ -199,9 +199,13 @@ class SimTransport:
             raise ValueError("max_packets must be a positive int")
         self.keyboard = keyboard
         self.plan = plan if plan is not None else FaultPlan()
-        self.max_packets = max_packets  # per-session cap, ENFORCED like Mi01Transport (default 40; a full apply needs 44)
+        self.max_packets = max_packets  # per-session cap, ENFORCED like Mi01Transport (default 40); H4.1 opens one transport per operation
         self.closed = False
         self.sent: list = []           # every request that was accepted for sending
+
+    @property
+    def packets_remaining(self) -> int:
+        return max(0, self.max_packets - len(self.sent))
 
     def exchange(self, packet: bytes) -> bytes:
         if self.closed:
@@ -260,14 +264,16 @@ class FakeFinder(DeviceFinder):
         self.present = present
         self.find_calls = 0
         self.open_calls = 0
+        self.budgets: list = []
         self.devices: list = []
 
     def find(self) -> list:
         self.find_calls += 1
         return [self.info] if self.present and self.keyboard.connected else []
 
-    def open(self, info: DeviceInfo) -> FakeDevice:
+    def open(self, info: DeviceInfo, *, budget: int | None) -> FakeDevice:
         self.open_calls += 1
+        self.budgets.append(budget)                  # what each operation session asked for (the buffer-level fake has no packets)
         if not self.keyboard.connected or not self.present:
             raise TransportDisconnected("no device to open")
         dev = FakeDevice(self.keyboard, self.plan, info)

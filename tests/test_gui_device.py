@@ -143,7 +143,8 @@ def test_initial_panel_states_and_the_simulated_nature_is_unmistakable(win):
     assert not p.read_btn.isEnabled() and not p.review_btn.isEnabled() and not p.apply_btn.isEnabled()
     assert p.table.rowCount() == 0 and "Nothing to compare yet" in p.empty.text()
     assert "SIMULATION CONTROLS" in [lab.text() for lab in p.findChildren(type(p.name)) if lab.objectName() == "heading"][-1]
-    assert p.packets.maximum() == 100 and p.packets.value() == 0 and "0 / 100" in p.packets_label.text()
+    assert p.packets.value() == 0 and "No session yet" in p.packets_label.text() and "Apply 33" in p.packets_label.text()
+    assert "Simulated transport limit: 100" in p.packets_label.text()
 
 
 def test_dock_toggle_shows_and_hides_without_touching_the_device(win):
@@ -179,7 +180,7 @@ def test_read_is_explicit_confirmed_and_shows_the_exact_phrase(win):
     assert phrase == "READ 744db02f" and "SIMULATED" in text and "11 packets" in text
     assert p.chips["sync"].text().startswith("Synchronized") and p.last_read.text().startswith("Last read: OK")
     assert p.table.rowCount() == 16 and "Device colours as last read" in p.empty.text()
-    assert p.workflow.auth.issued == 1 and p.packets.value() == 11
+    assert p.workflow.auth.issued == 1 and p.packets.value() == 11 and "Last session: Read, 11 of 11" in p.packets_label.text()
 
 
 def test_cancelled_read_and_review_issue_no_grant_and_send_no_packet(win):
@@ -286,23 +287,22 @@ def test_verified_apply_cap_100(win):
     assert v.kind == "verified" and p.banner_head.text() == "Verified (simulated)" and p.banner_head.property("level") == "ok"
     assert p.chips["verification"].text() == "Verified (simulated)" and p.chips["verification"].property("level") == "ok"
     assert p.chips["sync"].text().startswith("Synchronized") and not p.apply_btn.isEnabled()
-    assert "SIMULATED" in p.banner_detail.text() and p.packets.value() == 44
+    assert "SIMULATED" in p.banner_detail.text() and p.packets.value() == 33 and "Last session: Apply, 33 of 33" in p.packets_label.text()
 
 
-def test_cap_40_review_apply_is_acknowledged_but_not_verified(win):
+def test_todays_real_cap_of_40_no_longer_blocks_review_then_apply(win):
     p = open_panel(win)
     set_cap(p, 40)
     paint_writable_keys(win)
     p._on_connect_clicked()
     p.on_review()
-    assert "cannot complete" in p.summary.text()                                          # the panel warns BEFORE the apply
+    assert "refused" not in p.summary.text()                                              # no warning: 33 packets fit in 40
     v = apply_now(p)
-    assert v.kind == "unverified" and p.banner_head.text() == "Acknowledged, but NOT verified" and p.banner_head.property("level") == "warn"
-    assert p.chips["verification"].text().startswith("Not verified") and "Verified" not in p.chips["verification"].text().replace("Not verified", "")
-    assert p.packets.value() == 40 and p.packets.maximum() == 40
+    assert v.kind == "verified" and p.banner_head.text() == "Verified (simulated)" and p.banner_head.property("level") == "ok"
+    assert p.packets.value() == 33 and p.packets.maximum() == 33
 
 
-def test_cap_40_read_review_apply_is_unknown_partial(win):
+def test_read_review_apply_under_cap_40_is_verified_because_no_budget_carries_over(win):
     p = open_panel(win)
     set_cap(p, 40)
     paint_writable_keys(win)
@@ -310,10 +310,25 @@ def test_cap_40_read_review_apply_is_unknown_partial(win):
     p.on_read()
     p.on_review()
     v = apply_now(p)
-    assert v.kind == "unknown" and "UNKNOWN" in p.banner_head.text() and p.banner_head.property("level") == "bad"
-    assert "PARTIAL STATE POSSIBLE" in p.banner_detail.text()
-    assert p.chips["connection"].text() == "Link not confirmed lost" and p.chips["sync"].text().startswith("UNKNOWN")
-    assert p.connect_btn.text() == "Disconnect" and p.workflow.keyboard.connected
+    assert v.kind == "verified" and "PARTIAL" not in p.banner_detail.text() and p.workflow.manager.state.name == "SYNCED"
+    assert [len(t.sent) for t in p.workflow.finder.transports] == [11, 11, 33]
+
+
+def test_a_transport_limit_below_33_is_announced_and_the_apply_is_refused_before_aa23(win):
+    p = open_panel(win)
+    set_cap(p, 22)
+    paint_writable_keys(win)
+    p._on_connect_clicked()
+    p.on_review()
+    assert "refused before any AA 23" in p.summary.text()                                 # the panel warns BEFORE the apply
+    v = apply_now(p)
+    assert "REFUSED before any AA 23" in win.stub.prompts[-1][1] and "33 packets" in win.stub.prompts[-1][1]
+    assert v.kind == "budget_refused" and p.banner_head.property("level") == "warn"
+    assert p.banner_head.text() == "Refused before the write: not enough packets in the session"
+    assert "No AA 23 was sent" in p.banner_detail.text() and "PARTIAL" not in p.banner_detail.text()
+    assert p.chips["sync"].text().startswith("Synchronized") and p.chips["sync"].property("level") == "ok"           # known state, not UNKNOWN
+    assert p.chips["verification"].text().startswith("Not verified") and p.chips["verification"].property("level") == "warn"
+    assert p.workflow.keyboard.chunks_applied == 0 and not p.apply_btn.isEnabled()
 
 
 def test_verification_failures(win):
@@ -424,8 +439,10 @@ def test_simulation_controls_are_labelled_and_reset_works(win):
     box = p.cap_box.parentWidget()
     assert box.objectName() == "simbox" and p.fault_box.parentWidget() is box and p.unplug_btn.parentWidget() is box
     assert p.apply_btn.parentWidget() is not box and p.connect_btn.parentWidget() is not box
-    assert [p.cap_box.itemData(i) for i in range(p.cap_box.count())] == [40, 44, 100]
-    assert "40 packets" in p.cap_box.itemText(0) and "real transport" in p.cap_box.itemText(0)
+    assert [p.cap_box.itemData(i) for i in range(p.cap_box.count())] == [100, 40, 30, 22]
+    assert "no extra limit" in p.cap_box.itemText(0) and "real default cap" in p.cap_box.itemText(1) and "too small" in p.cap_box.itemText(3)
+    texts = [lab.text() for lab in box.findChildren(type(p.name))]
+    assert any("OWN session" in t and "Read Device 11, Review 11, Apply 33" in t and "NOT proof" in t for t in texts)      # the explanation of the budgets
     p.unplug_btn.click()
     assert not p.workflow.keyboard.connected
     p.reset_btn.click()
@@ -543,11 +560,14 @@ def _panel_scenario(w, cap, with_read):
 
 
 SCENARIOS = [
-    # id, cap, read first?, banner headline, banner level, PARTIAL STATE POSSIBLE shown?, manager state, verification chip
+    # id, transport limit, read first?, banner headline, banner level, PARTIAL STATE POSSIBLE shown?, manager state, verification chip
     ("cap100_review_apply", 100, False, "Verified (simulated)", "ok", False, "SYNCED", "Verified (simulated)"),
-    ("cap40_review_apply", 40, False, "Acknowledged, but NOT verified", "warn", False, "UNKNOWN", "Not verified: Acknowledged, but NOT verified"),
-    ("cap40_read_review_apply", 40, True, "UNKNOWN: partial state possible", "bad", True, "UNKNOWN", "Not verified: UNKNOWN: partial state possible"),
-    ("cap44_review_apply", 44, False, "Verified (simulated)", "ok", False, "SYNCED", "Verified (simulated)"),
+    ("cap40_review_apply", 40, False, "Verified (simulated)", "ok", False, "SYNCED", "Verified (simulated)"),
+    ("cap40_read_review_apply", 40, True, "Verified (simulated)", "ok", False, "SYNCED", "Verified (simulated)"),
+    ("cap30_review_apply", 30, False, "Refused before the write: not enough packets in the session", "warn", False, "SYNCED",
+     "Not verified: Refused before the write: not enough packets in the session"),
+    ("cap22_read_review_apply", 22, True, "Refused before the write: not enough packets in the session", "warn", False, "SYNCED",
+     "Not verified: Refused before the write: not enough packets in the session"),
 ]
 
 
@@ -570,7 +590,7 @@ def test_green_verified_is_unreachable_for_every_non_verified_result(win):
     seen = set()
     for fault in (None, SimFault.WRITE_TIMEOUT, SimFault.WRITE_BAD_ACK, SimFault.WRITE_DISCONNECT, SimFault.ACK_WITHOUT_APPLY,
                   SimFault.READBACK_MISMATCH):
-        for cap in (40, 44, 100):
+        for cap in (100, 40, 30, 22):
             p = open_panel(win)
             p._on_reset()
             set_cap(p, cap)
@@ -582,6 +602,6 @@ def test_green_verified_is_unreachable_for_every_non_verified_result(win):
             manager_says_verified = p.workflow.manager.verified_rgb is not None and p.workflow.last_apply.verified
             green = p.banner_head.property("level") == "ok"
             assert green == manager_says_verified
-            assert not green or (fault is None and cap >= 44)
+            assert not green or (fault is None and cap >= 40)
             seen.add((fault, cap, green))
     assert any(g for _, _, g in seen) and any(not g for _, _, g in seen)
