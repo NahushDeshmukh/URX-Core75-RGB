@@ -120,6 +120,7 @@ class DeviceManager:
         self._epoch = 0
         self.last_error: str | None = None
         self.transitions: list = []
+        self.close_failures: list = []                # H4.2b: (exception type name, text) of every session close() that raised (diagnostic only)
 
     # --- observation (never touches the device) --------------------------------------------------------------------
     @property
@@ -156,13 +157,15 @@ class DeviceManager:
         return dev
 
     def _drop_device(self) -> None:
-        """End the operation session (idempotent; closing a dead device never raises)."""
+        """End the operation session (idempotent). A close() that raises an ordinary Exception must never mask the operation's own outcome, so
+        it is not re-raised, but it is NOT silent: it is recorded in `close_failures` (H4.2b). The close is attempted once, never retried, and
+        the session is forgotten first so it can never be reused. BaseException (Ctrl+C, SystemExit) from close() is not caught here."""
         dev, self._device = self._device, None
         if dev is not None:
             try:
                 dev.close()
-            except Exception:                         # closing a dead device must never raise into the caller
-                pass
+            except Exception as e:
+                self.close_failures.append((type(e).__name__, str(e)))
 
     def _lose_state(self) -> None:
         self._snapshot = self._plan = self._verified = None
@@ -178,6 +181,19 @@ class DeviceManager:
         self._lose_state()
         self.last_error = reason
         self._set(S.UNKNOWN, reason)
+
+    def _abandon(self, reason: str) -> None:
+        """H4.2b state protection for an exception that must NOT be translated or swallowed (KeyboardInterrupt, SystemExit, GeneratorExit, or
+        anything that escaped unclassified): end the session, invalidate snapshot / plan / verified buffer, revoke every grant, and fall to
+        UNKNOWN. It never raises, never sets DISCONNECTED (nothing positively established it) and leaves an existing DISCONNECTED/ABSENT state
+        alone. The caller re-raises the ORIGINAL exception right after."""
+        try:
+            self._drop_device()
+        finally:                                      # the invalidation runs even if cleanup itself is interrupted (that exception propagates)
+            self._lose_state()
+            self.last_error = reason
+            if S.UNKNOWN in ALLOWED_TRANSITIONS[self._state]:
+                self._set(S.UNKNOWN, reason)
 
     def _require_detected(self) -> None:
         if self._state in (S.IDLE, S.ABSENT, S.DISCONNECTED) or self._info is None:
@@ -195,6 +211,13 @@ class DeviceManager:
             self.last_error = str(e)
             self._set(S.ABSENT, "detection failed")
             return self._state
+        except BaseException as e:
+            # H4.2b: an UNEXPECTED finder failure is not evidence that the keyboard is absent, so ABSENT is never claimed. Device info, snapshot,
+            # plan and verified buffer were cleared and every grant revoked above; the state falls to UNKNOWN where that transition exists
+            # (from DETECTED / SYNCED / UNKNOWN). From IDLE / ABSENT / DISCONNECTED the state is left as it was: those already claim nothing
+            # about a trustworthy device, and the transition table is not widened for this. The ORIGINAL exception is re-raised unchanged.
+            self._abandon(f"detection failed unexpectedly ({type(e).__name__}): {e}")
+            raise
         if len(found) == 1:
             self._info, self.last_error = found[0], None
             self._set(S.DETECTED, "detected")
@@ -208,16 +231,24 @@ class DeviceManager:
         self._require_detected()
         self._auth.consume(read_grant, Permission.READ)            # raises before any device contact
         try:
-            dev = self._open_session(self._info.read_budget)       # this read's own session: exactly one read's packets
-            snap = dev.read_state()
-        except TransportDisconnected as e:
-            self._link_lost(f"disconnected during read: {e}")
+            try:
+                dev = self._open_session(self._info.read_budget)   # this read's own session: exactly one read's packets
+                snap = dev.read_state()
+            except TransportDisconnected as e:
+                self._link_lost(f"disconnected during read: {e}")
+                raise
+            except (HardwareError, ProtocolError) as e:
+                self._unknown(f"read failed: {e}")
+                raise
+            except Exception as e:                                # H4.2b: anything the adapter did not translate (bare OSError, TransportError, ...)
+                self._unknown(f"read failed unexpectedly ({type(e).__name__}): {e}")
+                raise
+            finally:
+                self._drop_device()                               # the session ends with the operation, whatever happened
+        except BaseException as e:
+            if not isinstance(e, Exception):                      # KeyboardInterrupt / SystemExit / ...: protect the state, never translate
+                self._abandon(f"read interrupted ({type(e).__name__})")
             raise
-        except (HardwareError, ProtocolError) as e:
-            self._unknown(f"read failed: {e}")
-            raise
-        finally:
-            self._drop_device()                                   # the session ends with the operation, whatever happened
         self._epoch += 1
         self._plan = None
         self._snapshot = snap
@@ -234,14 +265,18 @@ class DeviceManager:
         translator = FrameTranslator(profile, self._policy)         # validates the policy against the profile
         if not isinstance(frame, Frame) or frame.led_count != profile.led_count:
             raise HardwareError(f"frame must be a Frame of {profile.led_count} LEDs")
-        snap = self.read_state(read_grant)
-        res = translator.translate(frame, snap.rgb)
+        snap = self.read_state(read_grant)                          # a failed read already left UNKNOWN with no plan (see read_state)
         try:
-            ref = self._backup_sink(snap)
-        except Exception as e:
-            raise HardwareError(f"backup failed, nothing will be written: {e}") from e
-        plan = ApplyPlan(res.buffer, snap, snap.rgb_sha256, write_digest(res.buffer), res.written_leds, res.ignored_leds, res.changed_offsets,
-                         res.eligible_offsets, ref, self._auth.now(), self._epoch)
+            res = translator.translate(frame, snap.rgb)
+            try:
+                ref = self._backup_sink(snap)
+            except Exception as e:
+                raise HardwareError(f"backup failed, nothing will be written: {e}") from e
+            plan = ApplyPlan(res.buffer, snap, snap.rgb_sha256, write_digest(res.buffer), res.written_leds, res.ignored_leds, res.changed_offsets,
+                             res.eligible_offsets, ref, self._auth.now(), self._epoch)
+        except BaseException:                                       # H4.2b: whatever interrupts planning, no half-built plan may survive
+            self._plan = None
+            raise
         self._plan = plan
         return plan
 
@@ -272,8 +307,21 @@ class DeviceManager:
         except (HardwareError, ProtocolError) as e:
             self._unknown(f"apply session could not be opened: {e}")
             return ApplyResult(WriteOutcome.NOT_SENT, self._state, False, (), f"nothing was written (session could not be opened): {e}")
+        except Exception as e:                                    # H4.2b: an unexpected failure to open: nothing was sent
+            self._unknown(f"apply session could not be opened ({type(e).__name__}): {e}")
+            return ApplyResult(WriteOutcome.NOT_SENT, self._state, False, (), f"nothing was written (session could not be opened, "
+                                                                              f"{type(e).__name__}): {e}")
+        except BaseException as e:                                # Ctrl+C / SystemExit while opening: protect the state, re-raise unchanged
+            self._abandon(f"apply interrupted while opening the session ({type(e).__name__})")
+            raise
         try:
             return self._apply_in_session(dev, plan)
+        except BaseException as e:
+            # Reached only by an exception that no phase classified (a BaseException, or a failure in the manager's own steps between the
+            # phases). The phases below turn every ordinary Exception into a classified ApplyResult, so this never translates anything: it
+            # invalidates snapshot / plan / verified buffer / grants, falls to UNKNOWN and re-raises the ORIGINAL exception.
+            self._abandon(f"apply failed unexpectedly ({type(e).__name__})")
+            raise
         finally:
             self._drop_device()                                   # closed on EVERY exit path; never reused
 
@@ -295,6 +343,10 @@ class DeviceManager:
         except (HardwareError, ProtocolError) as e:
             self._unknown(f"pre-write read failed: {e}")
             return ApplyResult(WriteOutcome.NOT_SENT, self._state, False, (), f"nothing was written (pre-write read failed): {e}")
+        except Exception as e:                                    # H4.2b: untranslated failure of the freshness read: no AA 23 has been sent
+            self._unknown(f"pre-write read failed unexpectedly ({type(e).__name__}): {e}")
+            return ApplyResult(WriteOutcome.NOT_SENT, self._state, False, (),
+                               f"nothing was written (pre-write read failed unexpectedly, {type(e).__name__}): {e}")
         if fresh.rgb_sha256 != plan.base_sha256 or not settings_unchanged(plan.base.settings, fresh.settings):
             plan.stale = True
             self._auth.revoke_all()
@@ -328,6 +380,13 @@ class DeviceManager:
         except (HardwareError, ProtocolError) as e:
             self._unknown(f"write failed: {e}")
             return ApplyResult(WriteOutcome.ABORTED, self._state, False, (), f"write failed, the keyboard state is UNKNOWN: {e}")
+        except Exception as e:
+            # H4.2b: an exception the adapter did not translate. The manager cannot know whether an AA 23 had left, so it assumes the worst
+            # (as the adapter does after the first AA 23): ABORTED, UNKNOWN, partial state possible. Never DISCONNECTED, never retried.
+            self._unknown(f"write failed unexpectedly ({type(e).__name__}): {e}")
+            return ApplyResult(WriteOutcome.ABORTED, self._state, False, (),
+                               f"write aborted unexpectedly ({type(e).__name__}), PARTIAL STATE POSSIBLE (the keyboard may hold a mixture of old "
+                               f"and new data): {e}")
         if not receipt.acknowledged:
             self._unknown("device did not acknowledge the write")
             return ApplyResult(WriteOutcome.ABORTED, self._state, False, (), "no acknowledgement; the keyboard state is UNKNOWN", receipt)
@@ -341,6 +400,10 @@ class DeviceManager:
             self._unknown(f"verification read failed: {e}")
             return ApplyResult(WriteOutcome.ACKNOWLEDGED_UNVERIFIED, self._state, True, (),
                                f"acknowledged but NOT verified: {e}", receipt)
+        except Exception as e:                                    # H4.2b: untranslated failure of the verifying read: never VERIFIED
+            self._unknown(f"verification read failed unexpectedly ({type(e).__name__}): {e}")
+            return ApplyResult(WriteOutcome.ACKNOWLEDGED_UNVERIFIED, self._state, True, (),
+                               f"acknowledged but NOT verified (unexpected {type(e).__name__}): {e}", receipt)
         check = verify_readback(plan.target_rgb, after.rgb)
         if not check.ok or not settings_unchanged(plan.base.settings, after.settings):
             why = check.detail or "settings block changed"
